@@ -1,6 +1,7 @@
 """Tests for the reconcile: the only place Shared Albums ever removes a file."""
 
 import os
+from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import MagicMock
 
@@ -231,6 +232,24 @@ class TestGuards:
         assert scene.run()[0].removed == 0
         assert scene.exists(STILL)
 
+    def test_a_library_path_that_is_the_album_copy_itself_is_not_a_match(self, tmp_path):
+        scene = Scene(tmp_path, library_copy=False)
+        scene.item = replace(scene.item, size=None)  # the library entry's write below changes the file's size
+        scene.add_library_copy(path=STILL)  # the index says a library holds this very file
+        result, items = scene.run()
+        assert result.removed == 0
+        assert scene.exists(STILL)
+        assert items["A1"][0].file == STILL
+
+    def test_a_library_path_that_reaches_the_album_copy_by_a_link_or_another_case_is_not_a_match(self, tmp_path):
+        scene = Scene(tmp_path, library_copy=False)
+        scene.item = replace(scene.item, size=None)
+        os.symlink(os.path.join(scene.root, "Shared Albums"), os.path.join(scene.root, "Sam"))
+        scene.add_library_copy(path="Sam/Beach Week/IMG_8812.JPG")
+        scene.index.add("PrimarySync", "SHARED ALBUMS/BEACH WEEK/img_8812.jpg", TAKEN, "IMG_8812", "photo", None, 5)
+        assert scene.run()[0].removed == 0
+        assert scene.exists(STILL)
+
     def test_an_album_copy_that_changed_size_is_left_alone(self, tmp_path):
         scene = Scene(tmp_path)
         _write(scene.root, STILL, b"someone's own edit")
@@ -355,6 +374,14 @@ class TestLivePhotoVideo:
         scene.state.written.discard(VIDEO)
         scene.run()
         assert scene.exists(VIDEO)
+
+    def test_a_library_video_that_is_the_album_video_itself_is_not_a_match(self, tmp_path):
+        scene = Scene(tmp_path, live=True)
+        scene.index.add("PrimarySync", VIDEO, TAKEN, "IMG_8812", "video", None, 0, "live_video", "L1")
+        result, items = scene.run()
+        assert scene.exists(VIDEO)
+        assert items["A1"][0].live_video == VIDEO
+        assert result.removed == 1, "only the still went"
 
     def test_a_failed_video_removal_leaves_it_pointed_at(self, tmp_path):
         scene = Scene(tmp_path, live=True)

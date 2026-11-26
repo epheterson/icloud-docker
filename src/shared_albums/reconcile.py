@@ -22,7 +22,8 @@ here and every one of them has to hold:
   decides otherwise: burst frames taken in one second look alike and are different
   photos, so a same-second look-alike with another name only leaves the manifest
   item marked ``possible duplicate``;
-- that library file is there, is a regular file and is not empty, checked now;
+- that library file is there, is a regular file, is not empty and is not the album copy itself
+  (the same file once links and case are resolved), checked now;
 - ``safe`` is true: the photo index covers every library that is backed up, with
   none failed or still being indexed;
 - it goes through the recycle bin when one is configured.
@@ -124,6 +125,11 @@ def _regular_and_not_empty(root: str, path: str) -> bool:
         return False
 
 
+def _is_same_file(root: str, first: str, second: str) -> bool:
+    """Whether two photos-relative paths are one file once links and case are resolved."""
+    return os.path.realpath(os.path.join(root, first)).casefold() == os.path.realpath(os.path.join(root, second)).casefold()
+
+
 def _is_unchanged(root: str, path: str, sizes: list[int | None]) -> bool:
     """Whether the album copy is still the size it was downloaded at (someone may have replaced it)."""
     try:
@@ -205,6 +211,8 @@ def reconcile(  # noqa: PLR0913 - one argument per guard
             continue
         if not all(_regular_and_not_empty(root, m.entry.path) for m in found):
             continue
+        if any(_is_same_file(root, path, m.entry.path) for m in found):
+            continue  # the "library copy" is the album copy itself; removing it would lose the photo
         if not _remove(root, path, recycle_bin):
             continue
         state.written.discard(path)
@@ -217,6 +225,8 @@ def reconcile(  # noqa: PLR0913 - one argument per guard
     for path, refs in videos.items():
         own = [library.live_video(m.entry) if (m := matches[ref]) and m.removes else None for ref in refs]
         if any(entry is None for entry in own) or not all(_regular_and_not_empty(root, e.path) for e in own):
+            continue
+        if any(_is_same_file(root, path, e.path) for e in own):
             continue
         if not _remove(root, path, recycle_bin):
             continue
