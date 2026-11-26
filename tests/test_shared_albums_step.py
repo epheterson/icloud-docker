@@ -595,3 +595,73 @@ class TestPermanentFailures:
         service = FakeSharedStreams([beach, hike])
         env.cycle(service)
         assert env.state().albums["A2"].ctag is None
+
+
+class TestLostFiles:
+    def _with_library_copy(self, env):
+        library_file = env.path("Sam", "2025", "IMG_8813.HEIC")
+        os.makedirs(os.path.dirname(library_file))
+        with open(library_file, "wb") as f:
+            f.write(b"full size original")
+        index = PhotoIndex(env.index_path)
+        index.add("PrimarySync", "Sam/2025/IMG_8813.HEIC", TAKEN + DAY, "IMG_8813", "photo", "other-fp", 12_000_000)
+        index.save()
+        return library_file
+
+    def test_a_photo_deleted_from_the_library_gets_its_album_copy_with_the_tag_unchanged(self, env):
+        library_file = self._with_library_copy(env)
+        beach = _beach()
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        assert env.manifest("Beach Week")["items"][1]["in_library"] is True
+        os.remove(library_file)
+        listed = beach.listed
+
+        result = env.cycle(service)  # the tag has not moved
+
+        assert beach.listed == listed + 1
+        assert result.new == 1
+        item = env.manifest("Beach Week")["items"][1]
+        assert item["file"] == "Shared Albums/Beach Week/IMG_8813.JPG"
+        assert "in_library" not in item
+        assert os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_8813.JPG"))
+        assert env.state().albums["A1"].ctag == "t1"
+
+    def test_an_empty_library_file_counts_as_lost(self, env):
+        library_file = self._with_library_copy(env)
+        beach = _beach()
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        open(library_file, "wb").close()
+        assert env.cycle(service).new == 1
+
+    def test_an_album_copy_someone_deleted_is_fetched_again(self, env):
+        beach = _beach()
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        os.remove(env.path("Shared Albums", "Beach Week", "IMG_8812.JPG"))
+        assert env.cycle(service).new == 1
+        assert os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_8812.JPG"))
+
+    def test_nothing_lost_means_nothing_listed(self, env):
+        self._with_library_copy(env)
+        beach = _beach()
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        listed = beach.listed
+        env.cycle(service)
+        assert beach.listed == listed
+
+    def test_a_vanished_photos_deleted_file_does_not_force_a_listing(self, env):
+        beach = _beach()
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        gone = beach.assets_list.pop(0)
+        beach.ctag = "t2"
+        env.cycle(service)
+        assert env.manifest("Beach Week")["items"][-1]["removed"]
+        os.remove(env.path("Shared Albums", "Beach Week", "IMG_8812.JPG"))
+        listed = beach.listed
+        env.cycle(service)
+        assert beach.listed == listed
+        assert gone.id == "S1"

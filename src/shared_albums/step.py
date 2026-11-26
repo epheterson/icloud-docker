@@ -139,8 +139,41 @@ def _current_items(state: SharedAlbumsState, root: str) -> dict[str, list[Manife
     return items
 
 
+def _usable(photos_root: str, path: str | None) -> bool:
+    """Whether a manifest path is a file that is there and not empty."""
+    if path is None:
+        return True
+    try:
+        return os.path.getsize(os.path.join(photos_root, path)) > 0
+    except OSError:
+        return False
+
+
+def _force_lost_files(state: SharedAlbumsState, root: str, photos_root: str) -> None:
+    """Make every album whose manifest points at a file that is gone be listed again this cycle.
+
+    A tag that has not moved would otherwise leave the album alone, so a photo deleted
+    from a library (the manifest points there) or an album copy someone removed would
+    stay lost for as long as the album did not change. Clearing the tag is what
+    ``list_changes`` reads as "list it again"; the plan then matches the library again
+    or downloads the album copy. One stat per manifest item, in this background step only.
+
+    Items that vanished from the album, or that are marked unavailable, are not looked at.
+    """
+    for album in state.albums.values():
+        items = read_items(_manifest_path(root, album.folder)) or []
+        if any(
+            not (_usable(photos_root, item.file) and _usable(photos_root, item.live_video))
+            for item in items
+            if item.removed is None and item.unavailable is None
+        ):
+            album.ctag = None
+
+
 def _files_that_exist(items: Iterable[ManifestItem], photos_root: str) -> list[ManifestItem]:
-    """The items whose file is really on disk, so the plan does not trust a file that is gone.
+    """The items whose file is really on disk, so the plan never counts on a file that is gone.
+
+    ``_force_lost_files`` makes sure an album with a lost file is listed, so the plan sees it.
 
     An item whose Live Photo video is missing keeps its still and loses only the video,
     which the plan then fetches again.
@@ -156,7 +189,9 @@ def _files_that_exist(items: Iterable[ManifestItem], photos_root: str) -> list[M
 
 
 def _apply_failures(
-    items: list[ManifestItem], failed_paths: set[str], unavailable: dict[str, str],
+    items: list[ManifestItem],
+    failed_paths: set[str],
+    unavailable: dict[str, str],
 ) -> tuple[list[ManifestItem], bool]:
     """Say honestly in the manifest that a file did not arrive.
 
@@ -256,6 +291,7 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
     root = os.path.join(photos_root, SHARED_ALBUMS_FOLDER)
     state = SharedAlbumsState.load(manifests_root=root)
     index = photo_index.PhotoIndex.load(photo_index.default_path())
+    _force_lost_files(state, root, photos_root)
     listing = list_changes(service, state, settings.exclude)
     today = datetime.now(UTC).date().isoformat()
 
