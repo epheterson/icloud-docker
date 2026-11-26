@@ -44,6 +44,12 @@ def atomic_write(path: str, payload: bytes) -> None:
     the rename, and the folder is fsynced after it (best effort, since not every
     platform can), so a power cut cannot leave an empty file under the real name.
 
+    Why the fsyncs: this runs on a NAS, where a power loss or a hard reboot is
+    ordinary. A rename alone can reach the disk before the file's bytes do, which
+    leaves a zero-length state file or manifest under the real name; the state
+    holds which files this feature wrote (the only ones it may ever remove), so a
+    torn write must never be possible.
+
     Args:
         path: File to write
         payload: Its new content

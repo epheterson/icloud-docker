@@ -2,14 +2,15 @@
 
 import json
 import os
+import stat
 import types
 from unittest.mock import patch
 
 import pytest
 
+from src.shared_albums import atomic_write
 from src.shared_albums.state import (
     FALLBACK_FOLDER_NAME,
-    AlbumState,
     SharedAlbumsState,
     assign_folder,
     clean_file_name,
@@ -17,6 +18,7 @@ from src.shared_albums.state import (
     recover_albums,
     rename_on_disk,
 )
+from tests.shared_albums_fakes import album_state
 
 
 def _album(guid="A1", name="Beach Week", owner="Sam"):
@@ -24,16 +26,7 @@ def _album(guid="A1", name="Beach Week", owner="Sam"):
 
 
 def _known(guid, name, folder, owner="Sam", removed=None):
-    return AlbumState(
-        guid=guid,
-        name=name,
-        folder=folder,
-        ctag="t1",
-        owner=owner,
-        created="2024-06-30T19:04:00Z",
-        added="2026-12-01",
-        removed=removed,
-    )
+    return album_state(guid, name, folder=folder, owner=owner, created="2024-06-30T19:04:00Z", removed=removed)
 
 
 def _state(*albums):
@@ -464,3 +457,61 @@ class TestWrittenAndPairs:
         path.write_text(json.dumps({k: v for k, v in _SECTIONS.items() if k != section}))
         SharedAlbumsState.load(str(path))
         assert (tmp_path / "s.json.corrupt").exists()
+
+
+class TestAtomicWrite:
+    """The durable write every Shared Albums file goes through."""
+
+    def test_writes_and_replaces(self, tmp_path):
+        path = str(tmp_path / "sub" / "state.json")
+        atomic_write(path, b"one")
+        atomic_write(path, b"two")
+        with open(path, "rb") as f:
+            assert f.read() == b"two"
+        assert os.listdir(tmp_path / "sub") == ["state.json"]
+
+    def test_file_and_folder_are_fsynced_before_returning(self, tmp_path):
+        path = str(tmp_path / "state.json")
+        synced = []
+        real_fsync = os.fsync
+
+        def spy(fd):
+            synced.append(os.fstat(fd).st_mode)
+            real_fsync(fd)
+
+        with patch("src.shared_albums.os.fsync", side_effect=spy):
+            atomic_write(path, b"x")
+        assert len(synced) == 2
+        assert stat.S_ISREG(synced[0])
+        assert stat.S_ISDIR(synced[1])
+
+    def test_content_is_synced_before_the_rename(self, tmp_path):
+        order = []
+        with (
+            patch("src.shared_albums.os.fsync", side_effect=lambda fd: order.append("fsync")),
+            patch("src.shared_albums.os.replace", side_effect=lambda a, b: order.append("replace")),
+        ):
+            atomic_write(str(tmp_path / "state.json"), b"x")
+        assert order == ["fsync", "replace", "fsync"]
+
+    def test_failed_replace_leaves_old_file_and_no_temp(self, tmp_path):
+        path = str(tmp_path / "state.json")
+        atomic_write(path, b"old")
+        with patch("src.shared_albums.os.replace", side_effect=OSError("disk full")), pytest.raises(OSError):
+            atomic_write(path, b"new")
+        assert os.listdir(tmp_path) == ["state.json"]
+        with open(path, "rb") as f:
+            assert f.read() == b"old"
+
+    def test_folder_that_cannot_be_synced_is_not_an_error(self, tmp_path):
+        real_open = os.open
+
+        def no_folders(path, flags, *args):
+            if os.path.isdir(path):
+                msg = "unsupported"
+                raise OSError(msg)
+            return real_open(path, flags, *args)
+
+        with patch("src.shared_albums.os.open", side_effect=no_folders):
+            atomic_write(str(tmp_path / "state.json"), b"x")
+        assert (tmp_path / "state.json").read_bytes() == b"x"

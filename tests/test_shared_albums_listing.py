@@ -5,26 +5,12 @@ import types
 import pytest
 
 from src.shared_albums.listing import list_changes, needs_listing
-from src.shared_albums.state import AlbumState, SharedAlbumsState
+from src.shared_albums.state import SharedAlbumsState
+from tests.shared_albums_fakes import FakeSharedAlbum, album_state
 
 
-class FakeAlbum:
-    """Duck-typed stand-in for icloudpy's SharedAlbum."""
-
-    def __init__(self, guid, name="Beach Week", ctag="t1", assets=("a1", "a2"), error=None):
-        self.guid = guid
-        self.name = name
-        self.ctag = ctag
-        self._assets = list(assets)
-        self._error = error
-        self.listed = 0
-
-    def assets(self, page_size=500):
-        self.listed += 1
-        yield from self._assets[:1]
-        if self._error:
-            raise self._error
-        yield from self._assets[1:]
+def FakeAlbum(guid, name="Beach Week", ctag="t1", assets=("a1", "a2"), error=None):  # noqa: N802 - reads as a class
+    return FakeSharedAlbum(guid, name, ctag, assets, error=error)
 
 
 class FakeService:
@@ -50,9 +36,7 @@ class FakeService:
 
 
 def _known(guid, name="Beach Week", ctag="t1", removed=None):
-    return AlbumState(
-        guid=guid, name=name, folder=name, ctag=ctag, owner=None, created=None, added="2026-12-01", removed=removed,
-    )
+    return album_state(guid, name, ctag=ctag, removed=removed)
 
 
 def _state(*albums, rootctag="r1"):

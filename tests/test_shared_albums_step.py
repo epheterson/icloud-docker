@@ -50,6 +50,27 @@ class Env:
     def path(self, *parts):
         return os.path.join(self.photos, *parts)
 
+    def library_copy(self, path="Sam/2025/IMG_8813.HEIC", present=True, complete=False, **fields):
+        """Leave the library as a photo pass would: the file on disk and a fresh index that lists it.
+
+        Without ``present`` the file is removed and the index lists nothing. ``complete`` says the
+        pass finished the library. Returns the file's full path.
+        """
+        full = self.path(*path.split("/"))
+        index = PhotoIndex(self.index_path)
+        if present:
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as f:
+                f.write(b"full size original")
+            stem = os.path.splitext(os.path.basename(path))[0]
+            index.add(entry(path=path, **{"taken": TAKEN + DAY, "stem": stem, "fingerprint": "other-fp", **fields}))
+        elif os.path.exists(full):
+            os.remove(full)
+        if complete:
+            index.mark_complete({"PrimarySync"})
+        index.save()
+        return full
+
 
 @pytest.fixture
 def env(tmp_path):
@@ -81,6 +102,17 @@ def _hike():
             FakeAsset("S3", filename="IMG_9000.JPG", fingerprint="fp3", created=TAKEN + 2 * DAY, size=60, position=2),
         ],
     )
+
+
+def _fails(message="reset", only=None, error=ConnectionError):
+    """An asset ``body`` that raises for every version, or only for ``only``; other versions get their bytes."""
+
+    def body(version):
+        if only is not None and version != only:
+            return b"x" * 1000
+        raise error(message)
+
+    return body
 
 
 class TestOffAndMissing:
@@ -179,13 +211,7 @@ class TestCycle:
         assert "A2" not in env.state().albums
 
     def test_library_photo_is_pointed_at_not_downloaded(self, env):
-        library_file = env.path("Sam", "2025", "IMG_8813.HEIC")
-        os.makedirs(os.path.dirname(library_file))
-        with open(library_file, "wb") as f:
-            f.write(b"full size original")
-        index = PhotoIndex(env.index_path)
-        index.add(entry(path="Sam/2025/IMG_8813.HEIC", taken=TAKEN + DAY, stem="IMG_8813", fingerprint="other-fp"))
-        index.save()
+        env.library_copy()
 
         result = env.cycle(FakeSharedStreams([_beach()]))
 
@@ -225,12 +251,8 @@ class TestFailures:
         assert os.path.exists(os.path.join(env.root, "Hike.json"))
 
     def test_failed_download_is_honest_in_the_manifest_and_retried(self, env):
-        def boom(version):
-            msg = "reset"
-            raise ConnectionError(msg)
-
         beach = _beach()
-        beach.assets_list[1].body = boom
+        beach.assets_list[1].body = _fails()
         service = FakeSharedStreams([beach])
 
         result = env.cycle(service)
@@ -251,14 +273,8 @@ class TestFailures:
         assert env.state().albums["A1"].ctag == "t1"
 
     def test_failed_live_photo_video_is_cleared_too(self, env):
-        def boom(version):
-            if version == "live_video":
-                msg = "reset"
-                raise ConnectionError(msg)
-            return b"x" * 1000
-
         live = {"size": 40, "type": "com.apple.quicktime-movie"}
-        album = FakeSharedAlbum("A1", "Beach Week", assets=[FakeAsset("S1", live_video=live, body=boom)])
+        album = FakeSharedAlbum("A1", "Beach Week", assets=[FakeAsset("S1", live_video=live, body=_fails(only="live_video"))])
         result = env.cycle(FakeSharedStreams([album]))
         assert result.failed == 1
         item = env.manifest("Beach Week")["items"][0]
@@ -524,14 +540,9 @@ class TestLivePhotosKeepTheirVideo:
 
 
 class TestPermanentFailures:
-    @staticmethod
-    def _boom(version):
-        msg = "reset"
-        raise ConnectionError(msg)
-
     def _album_with_a_file_that_never_arrives(self):
         album = _beach()
-        album.assets_list[1].body = self._boom
+        album.assets_list[1].body = _fails()
         return album
 
     def test_a_file_that_keeps_failing_is_marked_unavailable_and_stops_holding_tags_back(self, env):
@@ -586,7 +597,7 @@ class TestPermanentFailures:
 
     def test_a_pointer_at_a_file_that_failed_for_good_is_unavailable_too(self, env):
         beach, hike = _beach(), _hike()
-        beach.assets_list[0].body = self._boom
+        beach.assets_list[0].body = _fails()
         service = FakeSharedStreams([beach, hike])
         for _ in range(3):
             env.cycle(service)
@@ -596,13 +607,8 @@ class TestPermanentFailures:
         assert env.state().albums["A2"].ctag == "t5"
 
     def test_an_unavailable_live_video_leaves_the_still(self, env):
-        def body(version):
-            if version == "live_video":
-                return self._boom(version)
-            return b"x" * 1000
-
         live = {"size": 40, "type": "com.apple.quicktime-movie"}
-        album = FakeSharedAlbum("A1", "Beach Week", assets=[FakeAsset("S1", live_video=live, body=body)])
+        album = FakeSharedAlbum("A1", "Beach Week", assets=[FakeAsset("S1", live_video=live, body=_fails(only="live_video"))])
         service = FakeSharedStreams([album])
         for _ in range(3):
             env.cycle(service)
@@ -613,25 +619,15 @@ class TestPermanentFailures:
 
     def test_a_pointer_at_a_file_that_is_still_being_retried_withholds_the_tag(self, env):
         beach, hike = _beach(), _hike()
-        beach.assets_list[0].body = self._boom
+        beach.assets_list[0].body = _fails()
         service = FakeSharedStreams([beach, hike])
         env.cycle(service)
         assert env.state().albums["A2"].ctag is None
 
 
 class TestLostFiles:
-    def _with_library_copy(self, env):
-        library_file = env.path("Sam", "2025", "IMG_8813.HEIC")
-        os.makedirs(os.path.dirname(library_file))
-        with open(library_file, "wb") as f:
-            f.write(b"full size original")
-        index = PhotoIndex(env.index_path)
-        index.add(entry(path="Sam/2025/IMG_8813.HEIC", taken=TAKEN + DAY, stem="IMG_8813", fingerprint="other-fp"))
-        index.save()
-        return library_file
-
     def test_a_photo_deleted_from_the_library_gets_its_album_copy_with_the_tag_unchanged(self, env):
-        library_file = self._with_library_copy(env)
+        library_file = env.library_copy()
         beach = _beach()
         service = FakeSharedStreams([beach])
         env.cycle(service)
@@ -650,7 +646,7 @@ class TestLostFiles:
         assert env.state().albums["A1"].ctag == "t1"
 
     def test_an_empty_library_file_counts_as_lost(self, env):
-        library_file = self._with_library_copy(env)
+        library_file = env.library_copy()
         beach = _beach()
         service = FakeSharedStreams([beach])
         env.cycle(service)
@@ -689,7 +685,7 @@ class TestLostFiles:
         assert beach.listed == 2
 
     def test_nothing_lost_means_nothing_listed(self, env):
-        self._with_library_copy(env)
+        env.library_copy()
         beach = _beach()
         service = FakeSharedStreams([beach])
         env.cycle(service)
@@ -738,14 +734,18 @@ class TestWhatWeWrote:
         assert "Shared Albums/Beach Week/IMG_8812.JPG" not in env.state().written
 
     def test_a_failed_download_is_not_ours(self, env):
-        def boom(version):
-            msg = "reset"
-            raise ConnectionError(msg)
-
         album = _beach()
-        album.assets_list[1].body = boom
+        album.assets_list[1].body = _fails()
         env.cycle(FakeSharedStreams([album]))
         assert env.state().written == {"Shared Albums/Beach Week/IMG_8812.JPG"}
+
+
+@pytest.fixture
+def config(env):
+    """Shared Albums on, with one backed-up library, so the index can vouch for it."""
+    return {
+        "photos": {"destination": env.photos, "shared_albums": True, "filters": {"libraries": ["PrimarySync"]}},
+    }
 
 
 class TestOneCopyAcrossCycles:
@@ -753,30 +753,11 @@ class TestOneCopyAcrossCycles:
 
     LIBRARY = "Sam/2025/IMG_8812.HEIC"
 
-    @pytest.fixture
-    def config(self, env):
-        return {
-            "photos": {
-                "destination": env.photos,
-                "shared_albums": True,
-                "filters": {"libraries": ["PrimarySync"]},
-            },
-        }
-
     def _library(self, env, present):
-        """The state of the library after a photo pass: the file, and an index that says so."""
-        path = env.path(*self.LIBRARY.split("/"))
-        if present:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as f:
-                f.write(b"full size original")
-        elif os.path.exists(path):
-            os.remove(path)
-        index = PhotoIndex(env.index_path)
-        if present:
-            index.add(entry(path=self.LIBRARY, stem="IMG_8812", fingerprint="library-fp", asset_id="L1"))
-        index.mark_complete({"PrimarySync"})
-        index.save()
+        """The state of the library after a finished photo pass."""
+        env.library_copy(
+            self.LIBRARY, present, complete=True, taken=TAKEN, fingerprint="library-fp", asset_id="L1",
+        )
 
     def _album(self):
         return FakeSharedAlbum("A1", "Beach Week", assets=[FakeAsset("S1")])
@@ -842,14 +823,8 @@ class TestOneCopyAcrossCycles:
         [{"albums": ["Favorites"]}, {"extensions": ["jpg"]}, {"file_sizes": ["medium"]}],
         ids=["albums", "extensions", "no original"],
     )
-    def test_nothing_is_removed_when_filters_hide_some_photos(self, env, filters):
-        config = {
-            "photos": {
-                "destination": env.photos,
-                "shared_albums": True,
-                "filters": {"libraries": ["PrimarySync"], **filters},
-            },
-        }
+    def test_nothing_is_removed_when_filters_hide_some_photos(self, env, config, filters):
+        config["photos"]["filters"].update(filters)
         service = FakeSharedStreams([self._album()])
         album_file = env.path("Shared Albums", "Beach Week", "IMG_8812.JPG")
         self._library(env, present=False)
@@ -904,12 +879,6 @@ class TestVisualCheckEndToEnd:
     LIBRARY = "Sam/2025/DSC_0001.HEIC"
     SHIFTED = "Sam/2025/IMG_5555.HEIC"
 
-    @pytest.fixture
-    def config(self, env):
-        return {
-            "photos": {"destination": env.photos, "shared_albums": True, "filters": {"libraries": ["PrimarySync"]}},
-        }
-
     def _scene(self, env, library_image):
         from tests.test_looks_same import FakeSession, _api, _beach, _jpeg
 
@@ -920,26 +889,15 @@ class TestVisualCheckEndToEnd:
         service = FakeSharedStreams([album], session=session)
         return album, service, session, _api(session).photos
 
-    def _library_has_a_copy(self, env, library=LIBRARY, taken=TAKEN):
-        path = env.path(*library.split("/"))
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(b"original")
-        index = PhotoIndex(env.index_path)
-        stem = os.path.splitext(os.path.basename(library))[0]
-        index.add(entry(path=library, taken=taken, stem=stem, fingerprint="other-fp", asset_id="L1"))
-        index.mark_complete({"PrimarySync"})
-        index.save()
-
     def _run(self, env, config, album, service, photos, **library):
         env.cycle(service, config, photos)  # downloads the album copy: no library copy yet
-        self._library_has_a_copy(env, **library)
+        env.library_copy(**{"path": self.LIBRARY, "taken": TAKEN, "complete": True, "asset_id": "L1", **library})
         album.ctag = "t2"  # listed again, which is when the candidate pair is found
         env.cycle(service, config, photos)
 
     def test_a_time_zone_shifted_pair_that_looks_the_same_lets_the_album_copy_go(self, env, config):
         album, service, session, photos = self._scene(env, lambda jpeg, beach: jpeg(beach(), size=(80, 60)))
-        self._run(env, config, album, service, photos, library=self.SHIFTED, taken=TAKEN + timedelta(hours=7))
+        self._run(env, config, album, service, photos, path=self.SHIFTED, taken=TAKEN + timedelta(hours=7))
         assert env.state().pairs == {"S1|L1": True}
         item = env.manifest("Beach Week")["items"][0]
         assert (item["file"], item["match"]) == (self.SHIFTED, "looked the same")
@@ -1016,14 +974,9 @@ class TestOneAlbumAtATime:
 
 
 class TestExpiredUrls:
-    @staticmethod
-    def _gone(version):
-        msg = "Gone (410)"
-        raise OSError(msg)
-
     def test_an_expired_url_is_listed_again_and_never_counts_toward_unavailable(self, env):
         beach = _beach()
-        beach.assets_list[1].body = self._gone
+        beach.assets_list[1].body = _fails("Gone (410)", error=OSError)
         service = FakeSharedStreams([beach])
 
         for _ in range(5):
@@ -1045,10 +998,10 @@ class TestExpiredUrls:
 
     def test_an_expired_url_keeps_the_count_of_other_failures_where_it_was(self, env):
         beach = _beach()
-        beach.assets_list[1].body = TestPermanentFailures._boom  # noqa: SLF001
+        beach.assets_list[1].body = _fails()
         service = FakeSharedStreams([beach])
         env.cycle(service)
-        beach.assets_list[1].body = self._gone
+        beach.assets_list[1].body = _fails("Gone (410)", error=OSError)
         env.cycle(service)
         assert env.state().failures["S2"]["count"] == 1
 

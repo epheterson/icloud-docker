@@ -18,20 +18,11 @@ from src.shared_albums.manifest import (
     repoint_manifest,
     write_if_changed,
 )
-from src.shared_albums.state import AlbumState
+from tests.shared_albums_fakes import album_state
 
 
 def _album(removed=None):
-    return AlbumState(
-        guid="A1",
-        name="Beach Week",
-        folder="Beach Week",
-        ctag="t1",
-        owner="Sam",
-        created="2024-06-30T19:04:00Z",
-        added="2026-12-01",
-        removed=removed,
-    )
+    return album_state(owner="Sam", created="2024-06-30T19:04:00Z", removed=removed)
 
 
 def _items():
