@@ -489,6 +489,8 @@ photos:
 
 Shared Albums needs an iCloudPy that provides `shared_albums`; with an older one the step logs that once and does nothing. The first run lists every album once, which can take a while; later cycles read each album's change tag and list only the albums that changed. The step never deletes: an album or photo that disappears from iCloud stays on disk and is marked `removed` in its manifest.
 
+When you save an album photo to a library, the album copy is replaced by the library original on a later cycle (through the recycle bin if you use one), and the manifest points at the library file. Photos that are probably the same but share no name or exact time are compared by how they look; that comparison needs Pillow (`pip install pillow`), which is optional. Without it those photos are simply kept as separate copies.
+
 While this is on, the photo pass also writes `photo-index.json` beside the other state files in `/config`, a list of your library photos used to recognise album photos you already have. It reads no files and adds no network calls.
 
 ### Streaming Album Enumeration (Memory Optimization)

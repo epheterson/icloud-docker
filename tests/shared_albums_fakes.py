@@ -25,6 +25,7 @@ class FakeAsset:
         added_date=ADDED,
         body=None,
         content_length=None,
+        thumbnail_url=...,
     ):
         self.id = id
         self.filename = filename
@@ -38,6 +39,7 @@ class FakeAsset:
         self.added_date = added_date
         self.body = body
         self.content_length = content_length
+        self.thumbnail_url = f"https://thumbs.invalid/{id}" if thumbnail_url is ... else thumbnail_url
         self.versions = {"original": {"size": size, "type": "public.jpeg"}}
         if live_video:
             self.versions["live_video"] = live_video
@@ -93,7 +95,8 @@ class FakeSharedAlbum:
 class FakeSharedStreams:
     """Stands in for ``SharedStreamsService``; ``albums`` can be changed between cycles."""
 
-    def __init__(self, albums, rootctag="r1", changed_ids=()):
+    def __init__(self, albums, rootctag="r1", changed_ids=(), session=None):
+        self.session = session
         self.albums = albums
         self.rootctag = rootctag
         self.changed_ids = set(changed_ids)

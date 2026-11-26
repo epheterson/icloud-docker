@@ -19,6 +19,7 @@ from src.shared_albums import SHARED_ALBUMS_FOLDER, photo_index
 from src.shared_albums import plan as planning
 from src.shared_albums.download import download
 from src.shared_albums.listing import Listing, list_changes
+from src.shared_albums.looks_same import check_pairs
 from src.shared_albums.manifest import (
     ManifestItem,
     build_manifest,
@@ -365,6 +366,8 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
         state.albums[guid].removed = today
         _write_manifest(state, guid, [], old_items[guid], root, today)
 
+    # Settle candidate pairs by how they look (needs Pillow; bounded per cycle), then reconcile.
+    check_pairs(plan.unsure, state, api, service, timeout=config_parser.get_photos_request_timeout(config))
     # One copy, always: where a library now holds a photo, its original replaces the album copy.
     # Last, and never for a file downloaded this cycle.
     replaced, reconciled = reconcile(

@@ -30,8 +30,8 @@ class Env:
         self.config = {"photos": {"destination": self.photos, "shared_albums": True}}
         self.root = os.path.join(self.photos, "Shared Albums")
 
-    def cycle(self, service, config=None):
-        api = SimpleNamespace(shared_albums=service)
+    def cycle(self, service, config=None, photos=None):
+        api = SimpleNamespace(shared_albums=service, photos=photos)
         with (
             patch("src.shared_albums.state.state_file_path", return_value=self.state_path),
             patch("src.shared_albums.photo_index.default_path", return_value=self.index_path),
@@ -800,7 +800,8 @@ class TestOneCopyAcrossCycles:
         env.cycle(service)
         self._library(env, present=True)
         api = SimpleNamespace(
-            shared_albums=service, photos=SimpleNamespace(libraries={"PrimarySync": 1, "SharedSync-1": 2}),
+            shared_albums=service,
+            photos=SimpleNamespace(libraries={"PrimarySync": 1, "SharedSync-1": 2}),
         )
         with (
             patch("src.shared_albums.state.state_file_path", return_value=env.state_path),
@@ -829,3 +830,71 @@ class TestOneCopyAcrossCycles:
         env.cycle(service, config)
         assert not os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_8812.JPG"))
         assert list((tmp_path / "app").rglob("IMG_8812.JPG"))
+
+
+class TestVisualCheckEndToEnd:
+    """An unsure pair (same second, another name) is settled by how the two look, then reconciled."""
+
+    LIBRARY = "Sam/2025/DSC_0001.HEIC"
+
+    @pytest.fixture
+    def config(self, env):
+        return {
+            "photos": {"destination": env.photos, "shared_albums": True, "filters": {"libraries": ["PrimarySync"]}},
+        }
+
+    def _scene(self, env, library_image):
+        from tests.test_looks_same import FakeSession, _api, _beach, _jpeg
+
+        session = FakeSession(
+            {"https://thumbs.invalid/S1": _jpeg(_beach()), "https://lib.invalid/L1": library_image(_jpeg, _beach)},
+        )
+        album = FakeSharedAlbum("A1", "Beach Week", assets=[FakeAsset("S1", filename="IMG_5555.JPG")])
+        service = FakeSharedStreams([album], session=session)
+        return album, service, session, _api(session).photos
+
+    def _library_has_a_copy(self, env):
+        path = env.path(*self.LIBRARY.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"original")
+        index = PhotoIndex(env.index_path)
+        index.add("PrimarySync", self.LIBRARY, TAKEN, "DSC_0001", "photo", "other-fp", 12_000_000, asset_id="L1")
+        index.mark_complete({"PrimarySync"})
+        index.save()
+
+    def _run(self, env, config, album, service, photos):
+        env.cycle(service, config, photos)  # downloads the album copy: no library copy yet
+        self._library_has_a_copy(env)
+        album.ctag = "t2"  # listed again, which is when the candidate pair is found
+        env.cycle(service, config, photos)
+
+    def test_a_pair_that_looks_the_same_lets_the_album_copy_go(self, env, config):
+        album, service, session, photos = self._scene(env, lambda jpeg, beach: jpeg(beach(), size=(80, 60)))
+        self._run(env, config, album, service, photos)
+        assert env.state().pairs == {"S1|L1": True}
+        item = env.manifest("Beach Week")["items"][0]
+        assert (item["file"], item["match"]) == (self.LIBRARY, "looked the same")
+        assert not os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_5555.JPG"))
+
+    def test_a_pair_that_looks_different_keeps_the_album_copy_and_is_not_checked_again(self, env, config):
+        from tests.test_looks_same import _mountains
+
+        album, service, session, photos = self._scene(env, lambda jpeg, beach: jpeg(_mountains()))
+        self._run(env, config, album, service, photos)
+        assert env.state().pairs == {"S1|L1": False}
+        assert os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_5555.JPG"))
+        assert env.manifest("Beach Week")["items"][0]["file"] == "Shared Albums/Beach Week/IMG_5555.JPG"
+        fetched = len(session.gets)
+        album.ctag = "t3"
+        env.cycle(service, config, photos)
+        assert len(session.gets) == fetched
+
+    def test_without_pillow_the_album_copy_is_kept(self, env, config):
+        from src.shared_albums import looks_same
+
+        album, service, session, photos = self._scene(env, lambda jpeg, beach: jpeg(beach()))
+        with patch.object(looks_same, "Image", None):
+            self._run(env, config, album, service, photos)
+        assert env.state().pairs == {}
+        assert os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_5555.JPG"))
