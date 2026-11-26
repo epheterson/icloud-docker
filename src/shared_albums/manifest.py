@@ -11,9 +11,13 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Any
+
+from src import get_logger
+from src.shared_albums import atomic_write
+
+LOGGER = get_logger()
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -92,15 +96,59 @@ def build_manifest(album: AlbumState, items: list[ManifestItem], subscribed_by: 
     }
 
 
-def read_items(path: str) -> list[ManifestItem]:
-    """Read the items of an existing manifest; empty when it is missing or unreadable."""
+def read_manifest(path: str, set_aside: bool = True) -> dict[str, Any] | None:
+    """Read a manifest file.
+
+    Args:
+        path: The manifest
+        set_aside: When the file is not a manifest, move it to ``<path>.corrupt``
+            (with a warning) so the next write cannot overwrite what is in it
+
+    Returns:
+        The manifest, or None when the file is missing or was unusable. An I/O
+        error other than "not found" is raised: the album is skipped this cycle
+        rather than rebuilt from nothing.
+    """
     try:
         with open(path, encoding="utf-8") as f:
-            raw_items = json.load(f)["items"]
-        known = {f.name for f in fields(ManifestItem)}
-        return [ManifestItem(**{k: v for k, v in raw.items() if k in known}) for raw in raw_items]
-    except OSError, ValueError, KeyError, TypeError, AttributeError:
-        return []
+            data = json.load(f)
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and isinstance(data.get("items"), list):
+        return data
+    if set_aside:
+        LOGGER.warning("A Shared Album manifest could not be read; keeping a copy as .corrupt and starting it over.")
+        try:
+            os.replace(path, path + ".corrupt")
+        except OSError:
+            LOGGER.warning("Could not set the unreadable manifest aside.")
+    return None
+
+
+def read_items(path: str) -> list[ManifestItem] | None:
+    """Read the items of an existing manifest.
+
+    Returns:
+        The items, or None when there is no usable manifest (missing, or set
+        aside as ``.corrupt``). Items are parsed one by one: an item that is
+        not readable is skipped with a warning and the rest are kept.
+    """
+    data = read_manifest(path)
+    if data is None:
+        return None
+    known = {f.name for f in fields(ManifestItem)}
+    items = []
+    skipped = 0
+    for raw in data["items"]:
+        try:
+            items.append(ManifestItem(**{k: v for k, v in raw.items() if k in known}))
+        except TypeError, AttributeError:
+            skipped += 1
+    if skipped:
+        LOGGER.warning(f"Skipped {skipped} unreadable item(s) in a Shared Album manifest.")
+    return items
 
 
 def write_if_changed(path: str, manifest: dict[str, Any]) -> bool:
@@ -119,17 +167,7 @@ def write_if_changed(path: str, manifest: dict[str, Any]) -> bool:
                 return False
     except OSError:
         pass
-    folder = os.path.dirname(path) or "."
-    os.makedirs(folder, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(dir=folder, prefix=".manifest-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(payload)
-        os.replace(temp_path, path)
-    except BaseException:
-        if os.path.exists(temp_path):
-            os.unlink(temp_path)
-        raise
+    atomic_write(path, payload)
     return True
 
 

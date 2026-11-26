@@ -2,6 +2,7 @@
 
 import json
 import os
+from unittest.mock import patch
 
 import pytest
 
@@ -13,6 +14,7 @@ from src.shared_albums.manifest import (
     build_manifest,
     mark_removed,
     read_items,
+    read_manifest,
     write_if_changed,
 )
 from src.shared_albums.state import AlbumState
@@ -129,8 +131,6 @@ class TestWriteIfChanged:
         assert json.load(open(path, encoding="utf-8"))["subscribed_by"] == ["main", "alex"]
 
     def test_failed_write_leaves_the_old_manifest_and_no_temp_file(self, tmp_path):
-        from unittest.mock import patch
-
         path = str(tmp_path / "Beach Week.json")
         write_if_changed(path, build_manifest(_album(), [], ["main"]))
         before = open(path, "rb").read()
@@ -164,7 +164,7 @@ class TestMarkRemoved:
 
         # The album vanishes from iCloud: nothing is listed any more.
         album = _album(removed="2026-12-09")
-        gone = mark_removed(read_items(path), set(), "2026-12-09")
+        gone = mark_removed(read_items(path) or [], set(), "2026-12-09")
         assert write_if_changed(path, build_manifest(album, gone, ["main"])) is True
 
         manifest = json.load(open(path, encoding="utf-8"))
@@ -183,13 +183,52 @@ class TestReadItems:
         write_if_changed(path, build_manifest(_album(), _items(), ["main"]))
         assert read_items(path) == _items()
 
-    def test_missing_or_unreadable_gives_empty(self, tmp_path):
-        assert read_items(str(tmp_path / "nope.json")) == []
-        bad = tmp_path / "bad.json"
-        bad.write_text("{not json")
-        assert read_items(str(bad)) == []
-        bad.write_text(json.dumps({"items": [{"no": "id"}]}))
-        assert read_items(str(bad)) == []
+    def test_missing_manifest_gives_none_and_is_not_set_aside(self, tmp_path):
+        assert read_items(str(tmp_path / "nope.json")) is None
+        assert os.listdir(tmp_path) == []
+
+    @pytest.mark.parametrize("content", ["{not json", "[]", '{"items": "no"}', '{"album": "Beach Week"}', "\xff\xfe"])
+    def test_corrupt_manifest_is_set_aside_with_a_warning(self, tmp_path, content, caplog):
+        path = tmp_path / "Beach Week.json"
+        path.write_bytes(content.encode("latin-1"))
+        assert read_items(str(path)) is None
+        assert not path.exists()
+        assert (tmp_path / "Beach Week.json.corrupt").read_bytes() == content.encode("latin-1")
+        assert "could not be read" in caplog.text
+
+    def test_corrupt_manifest_that_cannot_be_moved_still_gives_none(self, tmp_path, caplog):
+        path = tmp_path / "Beach Week.json"
+        path.write_text("{not json")
+        with patch("src.shared_albums.manifest.os.replace", side_effect=OSError("read-only")):
+            assert read_items(str(path)) is None
+        assert "Could not set the unreadable manifest aside" in caplog.text
+
+    def test_read_manifest_can_leave_a_corrupt_file_alone(self, tmp_path):
+        path = tmp_path / "Beach Week.json"
+        path.write_text("{not json")
+        assert read_manifest(str(path), set_aside=False) is None
+        assert path.exists()
+
+    def test_other_io_errors_are_raised_not_treated_as_empty(self, tmp_path):
+        folder = tmp_path / "Beach Week.json"
+        folder.mkdir()
+        with pytest.raises(OSError):
+            read_items(str(folder))
+
+    def test_one_bad_item_does_not_drop_the_rest(self, tmp_path, caplog):
+        path = tmp_path / "Beach Week.json"
+        good = {"id": "S1", "file": "a.JPG", "removed": "2026-12-05"}
+        path.write_text(json.dumps({"items": [good, {"no": "id"}, "junk", {"id": "S3", "file": None}]}))
+        assert read_items(str(path)) == [
+            ManifestItem(id="S1", file="a.JPG", removed="2026-12-05"),
+            ManifestItem(id="S3", file=None),
+        ]
+        assert "Skipped 2 unreadable item(s)" in caplog.text
+
+    def test_empty_manifest_gives_empty_list(self, tmp_path):
+        path = tmp_path / "m.json"
+        path.write_text(json.dumps({"items": []}))
+        assert read_items(str(path)) == []
 
     def test_unknown_keys_are_ignored(self, tmp_path):
         path = tmp_path / "m.json"
