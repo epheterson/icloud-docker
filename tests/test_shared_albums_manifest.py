@@ -297,3 +297,11 @@ class TestRepointManifest:
         bad.write_text("{not json")
         assert repoint_manifest(str(bad), "A", "B") is False
         assert bad.read_text() == "{not json", "not set aside: it is another album's"
+
+
+def test_unavailable_is_written_and_read_back(tmp_path):
+    item = ManifestItem(id="S1", file=None, unavailable="not offered by Apple")
+    path = str(tmp_path / "m.json")
+    write_if_changed(path, build_manifest(_album(), [item], ["main"]))
+    assert read_items(path) == [item]
+    assert build_manifest(_album(), [ManifestItem(id="S2", file=None)], [])["items"][0].get("unavailable") is None

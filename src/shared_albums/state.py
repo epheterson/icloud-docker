@@ -61,6 +61,8 @@ class SharedAlbumsState:
     path: str = field(default_factory=lambda: state_file_path(STATE_FILENAME))
     rootctag: str | None = None
     albums: dict[str, AlbumState] = field(default_factory=dict)
+    # Consecutive cycles an asset's file failed to download, by asset id: {"count": n, "reason": why}.
+    failures: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: str | None = None, manifests_root: str | None = None) -> SharedAlbumsState:
@@ -98,7 +100,7 @@ class SharedAlbumsState:
                 str(guid): AlbumState(**{k: v for k, v in raw.items() if k in known})
                 for guid, raw in data["albums"].items()
             }
-            return cls(path=path, rootctag=data["rootctag"], albums=albums)
+            return cls(path=path, rootctag=data["rootctag"], albums=albums, failures=_read_failures(data.get("failures")))
         except ValueError, KeyError, TypeError, AttributeError:
             LOGGER.warning("The Shared Albums state file could not be read; starting over and keeping a copy.")
             try:
@@ -113,9 +115,23 @@ class SharedAlbumsState:
             "version": FORMAT_VERSION,
             "rootctag": self.rootctag,
             "albums": {guid: asdict(album) for guid, album in sorted(self.albums.items())},
+            "failures": dict(sorted(self.failures.items())),
         }
         text = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
         atomic_write(self.path, text.encode("utf-8"))
+
+
+def _read_failures(raw: Any) -> dict[str, dict[str, Any]]:
+    """The saved failure counts; anything unreadable is dropped (the counts start again) rather than the state."""
+    failures: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw, dict):
+        return failures
+    for asset_id, record in raw.items():
+        try:
+            failures[str(asset_id)] = {"count": int(record["count"]), "reason": str(record["reason"])}
+        except KeyError, TypeError, ValueError:
+            continue
+    return failures
 
 
 def recover_albums(root: str | None) -> dict[str, AlbumState]:

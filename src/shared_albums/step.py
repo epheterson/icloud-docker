@@ -36,6 +36,8 @@ LOGGER = get_logger()
 
 # This container's own account. Household members join in a later change.
 _SUBSCRIBERS = ["main"]
+# A file that has failed this many cycles in a row is marked unavailable and stops holding back tags.
+UNAVAILABLE_AFTER = 3
 _missing_service_logged = False
 
 
@@ -153,22 +155,65 @@ def _files_that_exist(items: Iterable[ManifestItem], photos_root: str) -> list[M
     return found
 
 
-def _apply_failures(items: list[ManifestItem], failed_paths: set[str]) -> tuple[list[ManifestItem], bool]:
+def _apply_failures(
+    items: list[ManifestItem], failed_paths: set[str], unavailable: dict[str, str],
+) -> tuple[list[ManifestItem], bool]:
     """Say honestly in the manifest that a file did not arrive.
 
+    Args:
+        items: An album's planned items
+        failed_paths: Files that did not download this cycle
+        unavailable: The failed files that have failed for good, with why
+
     Returns:
-        The items with failed files set to None, and whether any failed
+        The items with failed files set to None (and ``unavailable`` set for ones
+        that failed for good), and whether any failure is one that should be retried,
+        which is what keeps the album's tag back
     """
     fixed = []
-    failed = False
+    retry = False
     for item in items:
-        file = None if item.file in failed_paths else item.file
-        live = None if item.live_video in failed_paths else item.live_video
-        if (file, live) != (item.file, item.live_video):
-            failed = True
-            item = replace(item, file=file, live_video=live)  # noqa: PLW2901
+        bad = [path for path in (item.file, item.live_video) if path in failed_paths]
+        if bad:
+            changes: dict[str, Any] = {}
+            if item.file in failed_paths:
+                changes["file"] = None
+            if item.live_video in failed_paths:
+                changes["live_video"] = None
+            if all(path in unavailable for path in bad):
+                changes["unavailable"] = unavailable[bad[0]]
+            else:
+                retry = True
+            item = replace(item, **changes)  # noqa: PLW2901
         fixed.append(item)
-    return fixed, failed
+    return fixed, retry
+
+
+def _count_failures(state: SharedAlbumsState, plan: Any, result: Any) -> dict[str, str]:
+    """Update the per-asset failure counts, and say which failed files have failed for good.
+
+    An asset that fails in several cycles in a row (Apple has no original, a name too long
+    for the disk) must not hold back its album's tag and the cursor forever; one that
+    arrives clears its count.
+
+    Returns:
+        ``rel_path -> reason`` for the failed files that are now unavailable
+    """
+    failed_assets = {item.asset.id for item in result.failed}
+    failed_paths = {item.rel_path for item in result.failed}
+    for item in plan.downloads:
+        if item.rel_path not in failed_paths and item.asset.id not in failed_assets:
+            state.failures.pop(item.asset.id, None)
+    for item in result.failed:
+        record = state.failures.setdefault(item.asset.id, {"count": 0, "reason": ""})
+        record["reason"] = result.reasons.get(item.rel_path, "download_error")
+    for asset_id in failed_assets:
+        state.failures[asset_id]["count"] += 1
+    return {
+        item.rel_path: state.failures[item.asset.id]["reason"]
+        for item in result.failed
+        if state.failures[item.asset.id]["count"] >= UNAVAILABLE_AFTER
+    }
 
 
 def _write_manifest(
@@ -232,10 +277,11 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
         timeout=config_parser.get_photos_request_timeout(config),
     )
     failed_paths = {item.rel_path for item in result.failed}
+    unavailable = _count_failures(state, plan, result)
 
     by_guid = {album.guid: album for album in listing.seen}
     for guid, items in plan.items.items():
-        items, incomplete = _apply_failures(items, failed_paths)  # noqa: PLW2901
+        items, incomplete = _apply_failures(items, failed_paths, unavailable)  # noqa: PLW2901
         _write_manifest(state, guid, items, old_items[guid], root, today)
         # A tag is saved only for an album that arrived whole, so a failure is retried.
         if not incomplete:
@@ -247,13 +293,14 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
         state.albums[guid].removed = today
         _write_manifest(state, guid, [], old_items[guid], root, today)
 
-    nothing_failed = not listing.failed and not result.failed
+    retrying = [item for item in result.failed if item.rel_path not in unavailable]
+    nothing_failed = not listing.failed and not retrying
     if nothing_failed:
         state.rootctag = listing.rootctag
     state.save()
 
     new = sum(1 for item in plan.downloads if item.version == "original" and item.rel_path not in failed_paths)
-    outcome = SharedAlbumsResult(albums=len(listing.seen), new=new, failed=len(listing.failed) + len(result.failed))
+    outcome = SharedAlbumsResult(albums=len(listing.seen), new=new, failed=len(listing.failed) + len(retrying))
     _publish(outcome)
     return outcome
 

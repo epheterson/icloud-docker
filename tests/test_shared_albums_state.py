@@ -417,3 +417,27 @@ class TestRenameAlreadyDone:
         (tmp_path / "Old").mkdir()
         (tmp_path / "New").mkdir()
         assert rename_on_disk(str(tmp_path), "Old", "New") is False
+
+
+class TestFailureCounts:
+    def test_counts_round_trip(self, tmp_path):
+        state = SharedAlbumsState(path=str(tmp_path / "s.json"))
+        state.failures = {"S2": {"count": 2, "reason": "download_error"}}
+        state.save()
+        assert SharedAlbumsState.load(state.path).failures == state.failures
+
+    def test_a_state_from_before_failure_counts_loads_with_none(self, tmp_path):
+        path = tmp_path / "s.json"
+        path.write_text(json.dumps({"version": 1, "rootctag": "r1", "albums": {}}))
+        assert SharedAlbumsState.load(str(path)).failures == {}
+
+    @pytest.mark.parametrize(
+        "raw", ["junk", [1], {"S1": "x"}, {"S1": {"count": "many", "reason": "r"}}, {"S1": {"count": 1}}],
+    )
+    def test_unreadable_counts_are_dropped_not_the_state(self, tmp_path, raw):
+        path = tmp_path / "s.json"
+        path.write_text(json.dumps({"version": 1, "rootctag": "r1", "albums": {}, "failures": raw}))
+        loaded = SharedAlbumsState.load(str(path))
+        assert loaded.rootctag == "r1"
+        assert loaded.failures == {}
+        assert not (tmp_path / "s.json.corrupt").exists()

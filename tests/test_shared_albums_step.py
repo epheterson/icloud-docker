@@ -499,3 +499,99 @@ class TestLivePhotosKeepTheirVideo:
         env.cycle(service)
         assert os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_8812.MOV"))
         assert env.manifest("Beach Week")["items"][0]["live_video"] == "Shared Albums/Beach Week/IMG_8812.MOV"
+
+
+class TestPermanentFailures:
+    @staticmethod
+    def _boom(version):
+        msg = "reset"
+        raise ConnectionError(msg)
+
+    def _album_with_a_file_that_never_arrives(self):
+        album = _beach()
+        album.assets_list[1].body = self._boom
+        return album
+
+    def test_a_file_that_keeps_failing_is_marked_unavailable_and_stops_holding_tags_back(self, env):
+        beach = self._album_with_a_file_that_never_arrives()
+        service = FakeSharedStreams([beach])
+
+        for cycle in (1, 2):
+            result = env.cycle(service)
+            assert result.failed == 1, cycle
+            assert env.state().albums["A1"].ctag is None
+            assert env.state().rootctag is None
+        assert env.state().failures[beach.assets_list[1].id]["count"] == 2
+
+        result = env.cycle(service)  # the third failure in a row
+
+        assert result.failed == 0, "it no longer counts as something to retry"
+        item = env.manifest("Beach Week")["items"][1]
+        assert item["file"] is None
+        assert item["unavailable"] == "download_error"
+        assert item["id"] == "S2", "still listed"
+        state = env.state()
+        assert state.albums["A1"].ctag == "t1"
+        assert state.rootctag == "r1"
+
+        listed = beach.listed
+        env.cycle(service)
+        assert beach.listed == listed, "an unchanged album with an unavailable file is left alone"
+
+    def test_a_later_success_clears_it(self, env):
+        beach = self._album_with_a_file_that_never_arrives()
+        service = FakeSharedStreams([beach])
+        for _ in range(3):
+            env.cycle(service)
+        beach.assets_list[1].body = None
+        beach.ctag = "t2"
+
+        result = env.cycle(service)
+
+        assert result.new == 1
+        item = env.manifest("Beach Week")["items"][1]
+        assert item["file"] == "Shared Albums/Beach Week/IMG_8813.JPG"
+        assert "unavailable" not in item
+        assert env.state().failures == {}
+
+    def test_a_photo_apple_has_no_original_for_is_unavailable_with_that_reason(self, env):
+        album = _beach()
+        del album.assets_list[1].versions["original"]
+        service = FakeSharedStreams([album])
+        for _ in range(3):
+            env.cycle(service)
+        assert env.manifest("Beach Week")["items"][1]["unavailable"] == "not offered by Apple"
+
+    def test_a_pointer_at_a_file_that_failed_for_good_is_unavailable_too(self, env):
+        beach, hike = _beach(), _hike()
+        beach.assets_list[0].body = self._boom
+        service = FakeSharedStreams([beach, hike])
+        for _ in range(3):
+            env.cycle(service)
+        pointer = env.manifest("Hike")["items"][0]
+        assert pointer["file"] is None
+        assert pointer["unavailable"] == "download_error"
+        assert env.state().albums["A2"].ctag == "t5"
+
+    def test_an_unavailable_live_video_leaves_the_still(self, env):
+        def body(version):
+            if version == "live_video":
+                return self._boom(version)
+            return b"x" * 1000
+
+        live = {"size": 40, "type": "com.apple.quicktime-movie"}
+        album = FakeSharedAlbum("A1", "Beach Week", assets=[FakeAsset("S1", live_video=live, body=body)])
+        service = FakeSharedStreams([album])
+        for _ in range(3):
+            env.cycle(service)
+        item = env.manifest("Beach Week")["items"][0]
+        assert item["file"] == "Shared Albums/Beach Week/IMG_8812.JPG"
+        assert "live_video" not in item
+        assert item["unavailable"] == "download_error"
+
+    def test_a_pointer_at_a_file_that_is_still_being_retried_withholds_the_tag(self, env):
+        beach, hike = _beach(), _hike()
+        beach.assets_list[0].body = self._boom
+        service = FakeSharedStreams([beach, hike])
+        env.cycle(service)
+        assert env.state().albums["A2"].ctag is None

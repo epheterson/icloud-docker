@@ -31,10 +31,12 @@ class DownloadResult:
     Attributes:
         ok: Files written
         failed: Downloads that did not produce a file
+        reasons: Why, by the failed download's ``rel_path``
     """
 
     ok: int = 0
     failed: list[Download] = field(default_factory=list)
+    reasons: dict[str, str] = field(default_factory=dict)
 
 
 class _Source:
@@ -60,15 +62,27 @@ class _Source:
         return self._asset.download(version, **kwargs)
 
 
-def _fetch(item: Download, root: str, timeout: int) -> bool:
-    """Download one file; any error is a failed download, never an exception."""
+def _fetch(item: Download, root: str, timeout: int) -> tuple[bool, str | None]:
+    """Download one file; any error is a failed download, never an exception.
+
+    Returns:
+        Whether the file was written, and a short reason when it was not
+    """
     path = normalize_file_path(os.path.join(root, item.rel_path))
+    failure: dict[str, Any] = {}
     try:
+        if item.version not in item.asset.versions:
+            return False, "not offered by Apple"
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        return bool(download_photo_from_server(_Source(item.asset, item.mtime), item.version, path, timeout=timeout))
+        done = bool(
+            download_photo_from_server(
+                _Source(item.asset, item.mtime), item.version, path, timeout=timeout, failure=failure,
+            ),
+        )
     except Exception as e:  # noqa: BLE001 - one bad file must not stop the rest
         LOGGER.warning(f"A Shared Album file could not be downloaded: {type(e).__name__}")
-        return False
+        return False, "download_error"
+    return done, None if done else failure.get("reason", "download_error")
 
 
 def download(plan: Plan, root: str, max_threads: int = 1, timeout: int = DEFAULT_REQUEST_TIMEOUT_SEC) -> DownloadResult:
@@ -91,10 +105,11 @@ def download(plan: Plan, root: str, max_threads: int = 1, timeout: int = DEFAULT
             outcomes = list(pool.map(lambda item: _fetch(item, root, timeout), plan.downloads))
     else:
         outcomes = [_fetch(item, root, timeout) for item in plan.downloads]
-    for item, ok in zip(plan.downloads, outcomes, strict=True):
+    for item, (ok, reason) in zip(plan.downloads, outcomes, strict=True):
         if ok:
             result.ok += 1
         else:
             result.failed.append(item)
+            result.reasons[item.rel_path] = reason or "download_error"
     LOGGER.info(f"Shared Albums: {result.ok} files downloaded, {len(result.failed)} failed.")
     return result

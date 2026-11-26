@@ -50,6 +50,8 @@ class ManifestItem:
         fingerprint: Apple's fingerprint of the original; with ``taken`` and ``size`` it
             lets a later cycle recognise the same photo in another album
         size: Size in bytes of the album's copy
+        unavailable: Why no file could be fetched, once that has failed for several cycles in a row
+            (Apple does not offer the file, the name is too long, ...). The item stays listed, with no file.
     """
 
     id: str
@@ -64,12 +66,13 @@ class ManifestItem:
     removed: str | None = None
     fingerprint: str | None = None
     size: int | None = None
+    unavailable: str | None = None
 
 
 def _item_dict(item: ManifestItem) -> dict[str, Any]:
     """An item as it appears in the manifest: unset fields are left out."""
     result: dict[str, Any] = {"id": item.id, "file": item.file}
-    for name in ("added_by", "added", "taken", "kind", "live_video", "match", "removed", "fingerprint", "size"):
+    for name in ("added_by", "added", "taken", "kind", "live_video", "match", "removed", "fingerprint", "size", "unavailable"):
         value = getattr(item, name)
         if value is not None:
             result[name] = value

@@ -2,6 +2,7 @@
 
 import os
 from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 
@@ -17,7 +18,8 @@ def _plan(*downloads):
 def test_downloads_into_the_album_folder_and_stamps_the_capture_time(tmp_path):
     asset = FakeAsset("S1")
     result = download(
-        _plan(Download(asset, "Shared Albums/Beach Week/IMG_8812.JPG", "original", TAKEN, 1000)), str(tmp_path),
+        _plan(Download(asset, "Shared Albums/Beach Week/IMG_8812.JPG", "original", TAKEN, 1000)),
+        str(tmp_path),
     )
     path = tmp_path / "Shared Albums" / "Beach Week" / "IMG_8812.JPG"
     assert (result.ok, result.failed) == (1, [])
@@ -54,7 +56,8 @@ def test_live_photo_video_is_fetched_by_its_own_version(tmp_path):
 def test_a_short_body_fails_and_leaves_no_file(tmp_path):
     asset = FakeAsset("S1", body=b"short", content_length=1000)
     result = download(
-        _plan(Download(asset, "Shared Albums/Beach Week/IMG_8812.JPG", "original", TAKEN, 1000)), str(tmp_path),
+        _plan(Download(asset, "Shared Albums/Beach Week/IMG_8812.JPG", "original", TAKEN, 1000)),
+        str(tmp_path),
     )
     assert result.ok == 0
     assert [d.rel_path for d in result.failed] == ["Shared Albums/Beach Week/IMG_8812.JPG"]
@@ -70,7 +73,8 @@ def test_an_error_fails_that_file_and_the_rest_still_download(tmp_path):
     good = FakeAsset("S2", fingerprint="b")
     result = download(
         _plan(
-            Download(bad, "a/bad.JPG", "original", TAKEN, 1000), Download(good, "a/good.JPG", "original", TAKEN, 1000),
+            Download(bad, "a/bad.JPG", "original", TAKEN, 1000),
+            Download(good, "a/good.JPG", "original", TAKEN, 1000),
         ),
         str(tmp_path),
     )
@@ -103,3 +107,33 @@ def test_nothing_to_download(tmp_path):
     result = download(_plan(), str(tmp_path))
     assert (result.ok, result.failed) == (0, [])
     assert list(tmp_path.iterdir()) == []
+
+
+def test_failed_downloads_say_why(tmp_path):
+    def boom(version):
+        msg = "reset"
+        raise ConnectionError(msg)
+
+    no_original = FakeAsset("S2", fingerprint="b")
+    del no_original.versions["original"]
+    short = FakeAsset("S3", fingerprint="c", body=b"short", content_length=1000)
+    result = download(
+        _plan(
+            Download(FakeAsset("S1", body=boom), "a/boom.JPG", "original", TAKEN, 1000),
+            Download(no_original, "a/none.JPG", "original", TAKEN, 1000),
+            Download(short, "a/short.JPG", "original", TAKEN, 1000),
+        ),
+        str(tmp_path),
+    )
+    assert result.reasons == {
+        "a/boom.JPG": "download_error",
+        "a/none.JPG": "not offered by Apple",
+        "a/short.JPG": "size_mismatch",
+    }
+
+
+def test_an_error_outside_the_downloader_is_a_download_error(tmp_path):
+    asset = FakeAsset("S1")
+    with patch("src.shared_albums.download.download_photo_from_server", side_effect=RuntimeError("boom")):
+        result = download(_plan(Download(asset, "a/x.JPG", "original", TAKEN, 1000)), str(tmp_path))
+    assert result.reasons == {"a/x.JPG": "download_error"}
