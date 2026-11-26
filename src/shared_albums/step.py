@@ -291,6 +291,8 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
     root = os.path.join(photos_root, SHARED_ALBUMS_FOLDER)
     state = SharedAlbumsState.load(manifests_root=root)
     index = photo_index.PhotoIndex.load(photo_index.default_path())
+    # Forget files that are gone: a different file later put at the same path is not ours.
+    state.written = {path for path in state.written if os.path.isfile(os.path.join(photos_root, path))}
     _force_lost_files(state, root, photos_root)
     listing = list_changes(service, state, settings.exclude)
     today = datetime.now(UTC).date().isoformat()
@@ -313,6 +315,9 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
         timeout=config_parser.get_photos_request_timeout(config),
     )
     failed_paths = {item.rel_path for item in result.failed}
+    # Recorded as ours at download time; a file the plan adopted never gets here.
+    just_written = {item.rel_path for item in plan.downloads if item.rel_path not in failed_paths}
+    state.written |= just_written
     unavailable = _count_failures(state, plan, result)
 
     by_guid = {album.guid: album for album in listing.seen}

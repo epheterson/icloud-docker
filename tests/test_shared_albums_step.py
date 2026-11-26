@@ -665,3 +665,39 @@ class TestLostFiles:
         env.cycle(service)
         assert beach.listed == listed
         assert gone.id == "S1"
+
+
+class TestWhatWeWrote:
+    def test_downloads_are_recorded_as_ours(self, env):
+        env.cycle(FakeSharedStreams([_beach()]))
+        assert env.state().written == {
+            "Shared Albums/Beach Week/IMG_8812.JPG",
+            "Shared Albums/Beach Week/IMG_8813.JPG",
+        }
+
+    def test_an_adopted_file_is_never_recorded_as_ours(self, env):
+        folder = os.path.join(env.root, "Beach Week")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "IMG_8812.JPG"), "wb") as f:
+            f.write(b"x" * 1000)  # already there, exactly the declared size
+        result = env.cycle(FakeSharedStreams([_beach()]))
+        assert result.new == 1
+        assert env.state().written == {"Shared Albums/Beach Week/IMG_8813.JPG"}
+
+    def test_a_file_that_is_gone_stops_being_ours(self, env):
+        service = FakeSharedStreams([_beach()])
+        env.cycle(service)
+        os.remove(env.path("Shared Albums", "Beach Week", "IMG_8812.JPG"))
+        service.albums = []  # nothing else touches the file this cycle
+        env.cycle(service)
+        assert "Shared Albums/Beach Week/IMG_8812.JPG" not in env.state().written
+
+    def test_a_failed_download_is_not_ours(self, env):
+        def boom(version):
+            msg = "reset"
+            raise ConnectionError(msg)
+
+        album = _beach()
+        album.assets_list[1].body = boom
+        env.cycle(FakeSharedStreams([album]))
+        assert env.state().written == {"Shared Albums/Beach Week/IMG_8812.JPG"}

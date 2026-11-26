@@ -63,6 +63,11 @@ class SharedAlbumsState:
     albums: dict[str, AlbumState] = field(default_factory=dict)
     # Consecutive cycles an asset's file failed to download, by asset id: {"count": n, "reason": why}.
     failures: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Files this feature downloaded, relative to the photos destination. Only these can ever be
+    # removed by a reconcile; a file the plan adopted (it was already there) is never in the set.
+    written: set[str] = field(default_factory=set)
+    # Visual checks, by "<album asset id>|<library asset id>": True when the two look the same.
+    pairs: dict[str, bool] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: str | None = None, manifests_root: str | None = None) -> SharedAlbumsState:
@@ -100,7 +105,10 @@ class SharedAlbumsState:
                 str(guid): AlbumState(**{k: v for k, v in raw.items() if k in known})
                 for guid, raw in data["albums"].items()
             }
-            return cls(path=path, rootctag=data["rootctag"], albums=albums, failures=_read_failures(data.get("failures")))
+            return cls(path=path, rootctag=data["rootctag"], albums=albums, failures=_read_failures(data.get("failures")),
+                written=_read_written(data.get("written")),
+                pairs=_read_pairs(data.get("pairs")),
+            )
         except ValueError, KeyError, TypeError, AttributeError:
             LOGGER.warning("The Shared Albums state file could not be read; starting over and keeping a copy.")
             try:
@@ -116,6 +124,8 @@ class SharedAlbumsState:
             "rootctag": self.rootctag,
             "albums": {guid: asdict(album) for guid, album in sorted(self.albums.items())},
             "failures": dict(sorted(self.failures.items())),
+            "written": sorted(self.written),
+            "pairs": dict(sorted(self.pairs.items())),
         }
         text = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
         atomic_write(self.path, text.encode("utf-8"))
@@ -132,6 +142,16 @@ def _read_failures(raw: Any) -> dict[str, dict[str, Any]]:
         except KeyError, TypeError, ValueError:
             continue
     return failures
+
+
+def _read_written(raw: Any) -> set[str]:
+    """The saved list of files this feature wrote; unreadable entries are dropped, so they can never be deleted."""
+    return {path for path in raw if isinstance(path, str)} if isinstance(raw, list) else set()
+
+
+def _read_pairs(raw: Any) -> dict[str, bool]:
+    """The saved visual-check results; unreadable ones are dropped and checked again."""
+    return {str(key): value for key, value in raw.items() if isinstance(value, bool)} if isinstance(raw, dict) else {}
 
 
 def recover_albums(root: str | None) -> dict[str, AlbumState]:

@@ -430,3 +430,61 @@ class TestLivePhotosAcrossAlbumsAndCycles:
             [ManifestItem(id="S1", file="Shared Albums/A/a.JPG", live_video="Shared Albums/A/a.MOV", fingerprint="fp")],
         )
         assert known["lv:Shared Albums/A/a.JPG"] == "Shared Albums/A/a.MOV"
+
+
+class TestUnsureCandidates:
+    def test_a_known_photo_is_also_checked_for_a_library_lookalike(self):
+        existing = {}
+        register(
+            existing, "fp-beach-1", int(TAKEN.timestamp()), 1000, "IMG_5555", "Shared Albums/Beach Week/IMG_5555.JPG",
+        )
+        asset = FakeAsset("S1", filename="IMG_5555.JPG")
+        result = _run({"A1": [asset]}, index=_index({}), existing=existing)
+        assert result.downloads == []
+        assert [(a.id, e.path) for a, e in result.unsure] == [("S1", "Sam/2025/07/04/IMG_8812.HEIC")]
+
+    def test_every_candidate_is_listed_best_first_and_capped(self):
+        entries = [
+            {"path": f"Lib/{n}.HEIC", "stem": f"OTHER_{n}", "pixels": n, "fingerprint": f"x{n}"} for n in range(1, 9)
+        ]
+        asset = FakeAsset("S1", fingerprint="nope", filename="IMG_5555.JPG")
+        result = _run({"A1": [asset]}, index=_index(*entries))
+        paths = [e.path for _, e in result.unsure]
+        assert paths == [f"Lib/{n}.HEIC" for n in range(8, 3, -1)]
+
+
+class TestLibraryLiveVideo:
+    def _library(self, with_video=True, root=None):
+        from src.shared_albums.plan import Library
+
+        index = _index({"asset_id": "L1"})
+        if with_video:
+            index.add(
+                "PrimarySync", "Sam/2025/07/04/IMG_8812.MOV", TAKEN, "IMG_8812", "video", None, 0, "live_video", "L1",
+            )
+        return Library(index, root)
+
+    def test_the_libraries_own_video_is_found_by_asset_id(self):
+        library = self._library()
+        entry = library.index.by_second(int(TAKEN.timestamp()), variant="original")[0]
+        assert library.live_video(entry).path == "Sam/2025/07/04/IMG_8812.MOV"
+
+    def test_no_video_entry_means_none(self):
+        library = self._library(with_video=False)
+        assert library.live_video(library.index.entries()[0]) is None
+
+    def test_another_assets_video_is_not_this_ones(self):
+        library = self._library()
+        other = library.index.entries()[0].__class__(**{**library.index.entries()[0].__dict__, "asset_id": "L2"})
+        assert library.live_video(other) is None
+        assert library.live_video(library.index.entries()[0].__class__(**{**other.__dict__, "asset_id": ""})) is None
+
+    def test_a_video_file_that_is_gone_is_not_found(self, tmp_path):
+        library = self._library(root=str(tmp_path))
+        entry = library.index.by_second(int(TAKEN.timestamp()), variant="original")[0]
+        assert library.live_video(entry) is None
+
+    def test_without_an_index_there_is_nothing(self):
+        from src.shared_albums.plan import Library
+
+        assert Library(None, None).live_video(self._library().index.entries()[0]) is None

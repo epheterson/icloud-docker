@@ -35,6 +35,7 @@ from src.shared_albums.manifest import (
     MATCH_TIME_AND_NAME,
     ManifestItem,
 )
+from src.shared_albums.photo_index import LIVE_VIDEO
 from src.shared_albums.state import clean_file_name
 
 if TYPE_CHECKING:
@@ -51,6 +52,7 @@ MATCH_BY_FINGERPRINT = True
 
 # A time zone can shift a capture time by whole hours; look this far either way.
 _MAX_HOUR_SHIFT = 14
+_MAX_UNSURE = 5
 _LIVE_PREFIX = "lv:"
 _ISO = "%Y-%m-%dT%H:%M:%SZ"
 _VIDEO_EXTENSIONS = {"com.apple.quicktime-movie": ".MOV", "public.mpeg-4": ".MP4"}
@@ -170,20 +172,20 @@ def known_from_items(items: Iterable[ManifestItem]) -> dict[str, str]:
     return known
 
 
-class _Planner:
-    """Holds what one planning run has decided so far."""
+class Library:
+    """The household's library photos, as the photo index describes them, for matching.
 
-    def __init__(self, index: PhotoIndex | None, existing: dict[str, str], root: str | None):
+    Used by the plan (is this album photo already in a library?) and by the reconcile
+    (is it now?). Only files that are really there and not empty count, and only
+    ``original`` entries are matched.
+    """
+
+    def __init__(self, index: PhotoIndex | None, root: str | None):
+        """Create a view of ``index``; ``root`` is the photos destination (None skips the file checks)."""
         self.index = index
         self.root = root
-        self.known = dict(existing)
-        # Paths already spoken for: files of earlier cycles, and ones planned now.
-        self.tracked = {path.casefold() for path in self.known.values()}
-        self.plan = Plan()
 
-    # -- library matching
-
-    def _usable(self, entries: list[Entry]) -> list[Entry]:
+    def usable(self, entries: list[Entry]) -> list[Entry]:
         """Entries whose file really is there and not empty (always true without a root)."""
         if self.root is None:
             return entries
@@ -197,48 +199,67 @@ class _Planner:
         return found
 
     @staticmethod
-    def _best(entries: list[Entry]) -> Entry:
+    def best(entries: list[Entry]) -> Entry:
         """The library copy with the most pixels (then the first path, for a stable choice)."""
         return min(entries, key=lambda e: (-e.pixels, e.path))
 
-    def _library_match(
-        self, fingerprint: str | None, second: int | None, stem: str, kind: str,
-    ) -> tuple[Entry, str] | None:
+    def match(self, fingerprint: str | None, second: int | None, stem: str, kind: str) -> tuple[Entry, str] | None:
         """Tier 1 (fingerprint), then tier 2 (capture second, name and kind), against original files only."""
         if self.index is None:
             return None
         if MATCH_BY_FINGERPRINT and fingerprint:
-            found = self._usable(self.index.by_fingerprint(fingerprint, variant="original"))
+            found = self.usable(self.index.by_fingerprint(fingerprint, variant="original"))
             if found:
-                return self._best(found), MATCH_FINGERPRINT
+                return self.best(found), MATCH_FINGERPRINT
         if second is not None:
             found = [
                 e
-                for e in self._usable(self.index.by_second(second, variant="original"))
+                for e in self.usable(self.index.by_second(second, variant="original"))
                 if e.kind == kind and _same_name(e.stem, stem)
             ]
             if found:
-                return self._best(found), MATCH_TIME_AND_NAME
+                return self.best(found), MATCH_TIME_AND_NAME
         return None
 
-    def _unsure(self, second: int | None, stem: str, kind: str) -> Entry | None:
-        """A library photo that might be this one: same second, another name; or same name, off by whole hours."""
+    def unsure(self, second: int | None, stem: str, kind: str) -> list[Entry]:
+        """Library photos that might be this one: same second, another name; or same name, off by whole hours.
+
+        Returns:
+            Up to ``_MAX_UNSURE`` candidates, the ones with the most pixels first
+        """
         if self.index is None or second is None:
-            return None
-        same_second = [e for e in self._usable(self.index.by_second(second, variant="original")) if e.kind == kind]
-        different_name = [e for e in same_second if not _same_name(e.stem, stem)]
-        if different_name:
-            return self._best(different_name)
+            return []
+        same_second = [e for e in self.usable(self.index.by_second(second, variant="original")) if e.kind == kind]
+        found = [e for e in same_second if not _same_name(e.stem, stem)]
         for hours in range(1, _MAX_HOUR_SHIFT + 1):
             for shifted in (second - hours * 3600, second + hours * 3600):
-                found = [
+                found.extend(
                     e
-                    for e in self._usable(self.index.by_second(shifted, variant="original"))
+                    for e in self.usable(self.index.by_second(shifted, variant="original"))
                     if e.kind == kind and _same_name(e.stem, stem)
-                ]
-                if found:
-                    return self._best(found)
+                )
+        return sorted(found, key=lambda e: (-e.pixels, e.path))[:_MAX_UNSURE]
+
+    def live_video(self, entry: Entry) -> Entry | None:
+        """The library video that belongs to a library Live Photo, when the library backs it up and it is there."""
+        if self.index is None or not entry.asset_id:
+            return None
+        for candidate in self.usable(self.index.by_second(entry.taken, variant=LIVE_VIDEO)):
+            if candidate.library == entry.library and candidate.asset_id == entry.asset_id:
+                return candidate
         return None
+
+
+class _Planner:
+    """Holds what one planning run has decided so far."""
+
+    def __init__(self, index: PhotoIndex | None, existing: dict[str, str], root: str | None):
+        self.library = Library(index, root)
+        self.root = root
+        self.known = dict(existing)
+        # Paths already spoken for: files of earlier cycles, and ones planned now.
+        self.tracked = {path.casefold() for path in self.known.values()}
+        self.plan = Plan()
 
     # -- paths
 
@@ -316,17 +337,16 @@ class _Planner:
                     # The still is here but its video is not (never fetched, or deleted).
                     live_rel = self._queue_video(asset, os.path.dirname(still), still)
                     self.known[f"{_LIVE_PREFIX}{still}"] = live_rel
+                self.plan.unsure.extend((asset, e) for e in self.library.unsure(second, stem, kind))
                 return ManifestItem(file=still, live_video=live_rel, **facts)
 
-        library = self._library_match(fingerprint, second, stem, kind)
+        library = self.library.match(fingerprint, second, stem, kind)
         if library is not None:
             entry, how = library
             return ManifestItem(file=entry.path, in_library=True, match=how, **facts)
 
         duplicate = _name_key(second, stem) in self.known
-        unsure = self._unsure(second, stem, kind)
-        if unsure is not None:
-            self.plan.unsure.append((asset, unsure))
+        self.plan.unsure.extend((asset, e) for e in self.library.unsure(second, stem, kind))
 
         folder = f"{SHARED_ALBUMS_FOLDER}/{album_folder}"
         rel, adopted = self._claim(folder, filename, size)
