@@ -1,7 +1,9 @@
 """Tests for the photo index and its recording during the photo pass."""
 
+import contextlib
 import json
 import os
+import shutil
 import types
 from datetime import UTC, datetime
 from unittest.mock import patch
@@ -10,21 +12,13 @@ import pytest
 
 import tests
 from src import read_config, sync_photos
-from src.photo_download_manager import collect_download_task, generate_photo_path
+from src.photo_download_manager import collect_download_task, execute_download_task, generate_photo_path
 from src.shared_albums import photo_index
-from src.shared_albums.photo_index import PhotoIndex
+from src.shared_albums.photo_index import PhotoIndex, Recorder
 from tests import data
 
 TAKEN = datetime(2025, 7, 4, 13, 22, 10, tzinfo=UTC)
 SECOND = int(TAKEN.timestamp())
-
-
-@pytest.fixture(autouse=True)
-def _stop_recording():
-    """A recorder left active by one test must not leak into the next."""
-    photo_index.start_pass(None)
-    yield
-    photo_index.start_pass(None)
 
 
 def _add(index, **overrides):
@@ -80,6 +74,15 @@ class TestPhotoIndexFile:
         assert not loaded.complete_for({"PrimarySync", "SharedLibrary"})
         assert [os.path.basename(p) for p in os.listdir(tmp_path)] == ["photo-index.json"]
 
+    def test_variant_filter_returns_only_originals(self):
+        index = PhotoIndex("unused")
+        _add(index)
+        _add(index, path="Sam/IMG_8812 edit.JPG", variant="full")
+        assert [e.variant for e in index.by_second(SECOND)] == ["original", "full"]
+        assert [e.variant for e in index.by_second(SECOND, variant="original")] == ["original"]
+        assert [e.variant for e in index.by_fingerprint("fp-beach-1", variant="full")] == ["full"]
+        assert index.by_fingerprint("fp-beach-1", variant="original")[0].path == "Sam/2025/07/04/IMG_8812.HEIC"
+
     def test_adding_the_same_file_twice_keeps_one_entry(self):
         index = PhotoIndex("unused")
         _add(index)
@@ -98,6 +101,12 @@ class TestPhotoIndexFile:
     def test_index_corrupt_loads_none(self, tmp_path, content):
         path = tmp_path / "photo-index.json"
         path.write_text(content)
+        assert PhotoIndex.load(str(path)) is None
+
+    def test_index_from_the_first_format_loads_none(self, tmp_path):
+        # Version 1 had no variant, so its entries could be thumbnails.
+        path = tmp_path / "photo-index.json"
+        path.write_text(json.dumps({"version": 1, "complete": ["PrimarySync"], "entries": {}}))
         assert PhotoIndex.load(str(path)) is None
 
     def test_missing_index_loads_none(self, tmp_path):
@@ -120,126 +129,174 @@ class TestPhotoIndexFile:
 
 
 class TestRecording:
-    def test_photo_pass_records_existing_and_new_photos(self, tmp_path):
-        root = str(tmp_path / "photos")
-        index = PhotoIndex("unused")
-        photo_index.start_pass(index, root=root)
-        photo_index.set_library("PrimarySync")
-        existing = _photo(
+    def _recorder(self, tmp_path):
+        recorder = Recorder(PhotoIndex(str(tmp_path / "photo-index.json")), root=str(tmp_path))
+        recorder.set_library("PrimarySync")
+        return recorder
+
+    def test_existing_file_is_recorded_with_the_path_the_pass_computed(self, tmp_path):
+        recorder = self._recorder(tmp_path)
+        photo = _photo(
             "IMG_0001.JPG",
             size=4,
             fingerprint="fp-existing",
             created=datetime(2025, 7, 4, 13, 22, 11, tzinfo=UTC),
         )
-        new = _photo("IMG_0002.JPG", size=9, fingerprint="fp-new", created=datetime(2025, 7, 4, 13, 22, 12, tzinfo=UTC))
-        existing_path = generate_photo_path(existing, "original", root, None)
-        os.makedirs(root, exist_ok=True)
-        with open(existing_path, "wb") as f:
+        path = generate_photo_path(photo, "original", str(tmp_path), None)
+        with open(path, "wb") as f:
             f.write(b"data")
+        with photo_index.recording(recorder):
+            assert collect_download_task(photo, "original", str(tmp_path), set(), None, None) is None
+        entry = recorder.index.by_fingerprint("fp-existing")[0]
+        assert entry.path == os.path.relpath(path, str(tmp_path))
+        assert (entry.library, entry.stem, entry.kind, entry.pixels, entry.taken, entry.variant) == (
+            "PrimarySync",
+            "IMG_0001",
+            "photo",
+            12_000_000,
+            SECOND + 1,
+            "original",
+        )
 
-        assert collect_download_task(existing, "original", root, set(), None, None) is None
-        task = collect_download_task(new, "original", root, set(), None, None)
-
+    def test_new_file_is_recorded_only_after_it_is_written(self, tmp_path):
+        recorder = self._recorder(tmp_path)
+        photo = _photo("IMG_0002.JPG", size=9, fingerprint="fp-new")
+        with photo_index.recording(recorder):
+            task = collect_download_task(photo, "original", str(tmp_path), set(), None, None)
         assert task is not None
-        existing_entry = index.by_fingerprint("fp-existing")[0]
-        assert existing_entry.path == os.path.relpath(existing_path, root)
-        assert existing_entry.library == "PrimarySync"
-        assert existing_entry.stem == "IMG_0001"
-        assert existing_entry.kind == "photo"
-        assert existing_entry.pixels == 12_000_000
-        assert existing_entry.taken == SECOND + 1
-        assert index.by_fingerprint("fp-new")[0].path == os.path.relpath(task.photo_path, root)
+        assert recorder.index.by_fingerprint("fp-new") == []  # queued, not yet downloaded
+        with patch("src.photo_download_manager.download_photo_from_server", return_value=True):
+            assert execute_download_task(task) is True
+        assert recorder.index.by_fingerprint("fp-new")[0].path == os.path.relpath(task.photo_path, str(tmp_path))
 
-    def test_collision_branch_records_the_existing_suffix_copy(self, tmp_path):
-        root = str(tmp_path)
-        index = PhotoIndex("unused")
-        photo_index.start_pass(index, root=root)
+    def test_failed_download_leaves_no_entry_and_marks_the_library_incomplete(self, tmp_path):
+        recorder = self._recorder(tmp_path)
+        photo = _photo("IMG_0002.JPG", size=9, fingerprint="fp-new")
+        with photo_index.recording(recorder):
+            task = collect_download_task(photo, "original", str(tmp_path), set(), None, None)
+        with patch("src.photo_download_manager.download_photo_from_server", return_value=False):
+            assert execute_download_task(task) is False
+        assert recorder.index.entries() == []
+        recorder.finish(["PrimarySync"], set())
+        assert not recorder.index.complete_for({"PrimarySync"})
+
+    def test_download_that_raises_marks_the_library_incomplete(self, tmp_path):
+        recorder = self._recorder(tmp_path)
+        photo = _photo("IMG_0002.JPG", size=9)
+        with photo_index.recording(recorder):
+            task = collect_download_task(photo, "original", str(tmp_path), set(), None, None)
+        with patch("src.photo_download_manager.download_photo_from_server", side_effect=RuntimeError("boom")):
+            assert execute_download_task(task) is False
+        recorder.finish(["PrimarySync"], set())
+        assert not recorder.index.complete_for({"PrimarySync"})
+
+    def test_hardlinked_file_is_recorded(self, tmp_path):
+        recorder = self._recorder(tmp_path)
+        photo = _photo("IMG_0004.JPG", size=9, fingerprint="fp-link")
+        with photo_index.recording(recorder):
+            task = collect_download_task(photo, "original", str(tmp_path), set(), None, None)
+        task.hardlink_source = "elsewhere"
+        with patch("src.photo_download_manager.create_hardlink", return_value=True):
+            assert execute_download_task(task) is True
+        assert recorder.index.by_fingerprint("fp-link")
+
+    def test_only_the_original_and_the_edit_are_indexed(self, tmp_path):
+        recorder = self._recorder(tmp_path)
+        for size in ("thumb", "medium", "original_alt", "live_video_original"):
+            recorder.record(_photo(), size, f"x/{size}.JPG")
+        assert recorder.index.entries() == []
+        recorder.record(_photo(), "original", "x/IMG_8812.JPG")
+        recorder.record(_photo(), "full", "x/IMG_8812 edit.JPG")
+        assert [e.variant for e in recorder.index.entries()] == ["original", "full"]
+
+    def test_a_pass_without_a_recorder_does_nothing(self, tmp_path):
         photo_index.set_library("PrimarySync")
-        photo = _photo("IMG_0003.JPG", size=4, fingerprint="fp-clash")
-        from src.photo_path_utils import generate_photo_filename_with_metadata, set_default_filename_format
-
-        set_default_filename_format("simple")
-        try:
-            plain = os.path.join(root, "IMG_0003.JPG")
-            with open(plain, "wb") as f:
-                f.write(b"another photo with the same name")
-            suffix = os.path.join(root, generate_photo_filename_with_metadata(photo, "original", "metadata"))
-            with open(suffix, "wb") as f:
-                f.write(b"data")
-            assert collect_download_task(photo, "original", root, set(), None, None) is None
-        finally:
-            set_default_filename_format("metadata")
-        assert index.by_fingerprint("fp-clash")[0].path == os.path.basename(suffix)
-
-    def test_recording_is_off_without_a_pass(self):
-        photo_index.set_library("PrimarySync")
-        photo_index.record_photo(_photo(), "original", "x/IMG_8812.JPG")  # no index, nothing to assert but no error
+        assert photo_index.current() is None
+        task = collect_download_task(_photo(size=9), "original", str(tmp_path), set(), None, None)
+        assert task.recorder is None
+        with patch("src.photo_download_manager.download_photo_from_server", return_value=False):
+            assert execute_download_task(task) is False
 
     def test_recording_needs_a_library(self):
-        index = PhotoIndex("unused")
-        photo_index.start_pass(index)
-        photo_index.record_photo(_photo(), "original", "IMG_8812.JPG")
-        assert index.by_second(SECOND) == []
+        recorder = Recorder(PhotoIndex("unused"))
+        recorder.record(_photo(), "original", "IMG_8812.JPG")
+        assert recorder.index.entries() == []
 
-    def test_live_video_is_not_a_photo_of_its_own(self):
-        index = PhotoIndex("unused")
-        photo_index.start_pass(index)
-        photo_index.set_library("PrimarySync")
-        photo_index.record_photo(_photo(), "live_video_original", "IMG_8812.MOV")
-        assert index.by_second(SECOND) == []
+    def test_photo_without_a_capture_time_is_skipped(self, tmp_path):
+        recorder = self._recorder(tmp_path)
+        recorder.record(_photo(created=datetime.fromtimestamp(0, tz=UTC)), "original", "IMG_8812.JPG")
+        assert recorder.index.entries() == []
 
-    def test_photo_without_a_capture_time_is_skipped(self):
-        index = PhotoIndex("unused")
-        photo_index.start_pass(index)
-        photo_index.set_library("PrimarySync")
-        photo_index.record_photo(_photo(created=datetime.fromtimestamp(0, tz=UTC)), "original", "IMG_8812.JPG")
-        assert index.entries() == []
-
-    def test_movie_is_a_video_and_missing_details_are_tolerated(self):
-        index = PhotoIndex("unused")
-        photo_index.start_pass(index)
-        photo_index.set_library("PrimarySync")
-        photo = _photo("MOV_0001.MOV", item_type="movie", fingerprint=None, dimensions=None)
-        photo_index.record_photo(photo, "original", "MOV_0001.MOV")
-        entry = index.by_second(SECOND)[0]
+    def test_movie_is_a_video_and_missing_details_are_tolerated(self, tmp_path):
+        recorder = self._recorder(tmp_path)
+        recorder.record(
+            _photo("MOV_0001.MOV", item_type="movie", fingerprint=None, dimensions=None),
+            "original",
+            "MOV_0001.MOV",
+        )
+        entry = recorder.index.by_second(SECOND)[0]
         assert (entry.kind, entry.fingerprint, entry.pixels) == ("video", None, 0)
 
-    def test_unreadable_photo_is_skipped_quietly(self):
-        index = PhotoIndex("unused")
-        photo_index.start_pass(index)
-        photo_index.set_library("PrimarySync")
-        photo_index.record_photo(_photo(name=None), "original", "x")  # no filename (some GoPro videos)
-        assert index.entries() == []
+    def test_unreadable_photo_is_skipped_quietly(self, tmp_path):
+        recorder = self._recorder(tmp_path)
+        recorder.record(_photo(name=None), "original", "x")  # no filename (some GoPro videos)
+        assert recorder.index.entries() == []
 
     def test_without_a_root_the_path_is_kept_as_given(self):
-        index = PhotoIndex("unused")
-        photo_index.start_pass(index)
-        photo_index.set_library("PrimarySync")
-        photo_index.record_photo(_photo(), "original", "Sam/IMG_8812.JPG")
-        assert index.by_second(SECOND)[0].path == "Sam/IMG_8812.JPG"
+        recorder = Recorder(PhotoIndex("unused"))
+        recorder.set_library("PrimarySync")
+        recorder.record(_photo(), "original", "Sam/IMG_8812.JPG")
+        assert recorder.index.by_second(SECOND)[0].path == "Sam/IMG_8812.JPG"
+
+    def test_failure_without_a_library_is_ignored(self, tmp_path):
+        recorder = Recorder(PhotoIndex(str(tmp_path / "photo-index.json")))
+        recorder.note_failure(None)
+        recorder.finish(["PrimarySync"], set())
+        assert recorder.index.complete_for({"PrimarySync"})
 
 
-class TestFinishPass:
+class TestContext:
+    def test_recorder_is_current_only_inside_the_pass(self):
+        recorder = Recorder(PhotoIndex("unused"))
+        assert photo_index.current() is None
+        with photo_index.recording(recorder):
+            assert photo_index.current() is recorder
+            photo_index.set_library("PrimarySync")
+            assert recorder.library == "PrimarySync"
+        assert photo_index.current() is None
+
+    def test_recorder_is_cleared_when_the_pass_raises(self):
+        with pytest.raises(RuntimeError), photo_index.recording(Recorder(PhotoIndex("unused"))):
+            msg = "pass failed"
+            raise RuntimeError(msg)
+        assert photo_index.current() is None
+
+
+class TestFinish:
     def test_finish_marks_only_libraries_that_finished_and_saves(self, tmp_path):
-        index = PhotoIndex(str(tmp_path / "photo-index.json"))
-        photo_index.start_pass(index)
-        photo_index.finish_pass(["PrimarySync", "SharedSync-1"], {"SharedSync-1"})
-        loaded = PhotoIndex.load(index.path)
+        recorder = Recorder(PhotoIndex(str(tmp_path / "photo-index.json")))
+        recorder.finish(["PrimarySync", "SharedSync-1"], {"SharedSync-1"})
+        loaded = PhotoIndex.load(recorder.index.path)
         assert loaded.complete_for({"PrimarySync"})
         assert not loaded.complete_for({"SharedSync-1"})
-        # Recording stopped with the pass.
-        photo_index.set_library("PrimarySync")
-        photo_index.record_photo(_photo(), "original", "x")
-        assert index.by_second(SECOND) == []
 
-    def test_finish_with_no_pass_does_nothing(self):
-        photo_index.finish_pass(["PrimarySync"], set())
+    def test_a_failed_download_bars_only_its_library(self, tmp_path):
+        recorder = Recorder(PhotoIndex(str(tmp_path / "photo-index.json")))
+        recorder.note_failure("SharedSync-1")
+        recorder.finish(["PrimarySync", "SharedSync-1"], set())
+        assert recorder.index.complete_for({"PrimarySync"})
+        assert not recorder.index.complete_for({"SharedSync-1"})
+
+    def test_narrowed_pass_completes_nothing_but_still_saves(self, tmp_path):
+        recorder = Recorder(PhotoIndex(str(tmp_path / "photo-index.json")))
+        recorder.narrowed = True
+        recorder.finish(["PrimarySync"], set())
+        assert not PhotoIndex.load(recorder.index.path).complete_for({"PrimarySync"})
 
     def test_unwritable_index_warns_and_does_not_raise(self, tmp_path, caplog):
-        index = PhotoIndex(str(tmp_path / "photo-index.json"))
-        photo_index.start_pass(index)
+        recorder = Recorder(PhotoIndex(str(tmp_path / "photo-index.json")))
         with patch.object(PhotoIndex, "save", side_effect=OSError("read-only")):
-            photo_index.finish_pass(["PrimarySync"], set())
+            recorder.finish(["PrimarySync"], set())
         assert "Could not write the photo index" in caplog.text
 
 
@@ -253,40 +310,67 @@ class TestPhotoPass:
         config["photos"]["filters"]["libraries"] = ["PrimarySync"]
         index_path = str(tmp_path / "state" / "photo-index.json")
 
-        def _run(shared_albums, sync_albums=None):
+        def _run(shared_albums, filters=None, patches=()):
             config["photos"]["shared_albums"] = shared_albums
+            config["photos"]["filters"].update(filters or {})
             service = data.ICloudPyServiceMock(data.AUTHENTICATED_USER, data.VALID_PASSWORD)
-            with patch("src.shared_albums.photo_index.default_path", return_value=index_path):
-                if sync_albums is None:
-                    sync_photos.sync_photos(config=config, photos=service.photos)
-                else:
-                    with patch("src.sync_photos._sync_albums_by_configuration", side_effect=sync_albums):
-                        sync_photos.sync_photos(config=config, photos=service.photos)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch("src.shared_albums.photo_index.default_path", return_value=index_path))
+                for p in patches:
+                    stack.enter_context(p)
+                sync_photos.sync_photos(config=config, photos=service.photos)
             return index_path
 
         yield _run
         if os.path.isdir(tests.TEMP_DIR):
-            import shutil
-
             shutil.rmtree(tests.TEMP_DIR)
 
     def test_pass_writes_the_index_when_on(self, run):
-        path = run(True)
-        index = PhotoIndex.load(path)
+        index = PhotoIndex.load(run(True, filters={"albums": None}))
         assert index is not None
         assert index.complete_for({"PrimarySync"})
         assert index.entries(), "the mocked library's photos are indexed"
         assert all(not os.path.isabs(e.path) for e in index.entries())
+        assert {e.variant for e in index.entries()} == {"original"}, "medium and thumb copies are not indexed"
 
     def test_photo_pass_writes_no_index_when_off(self, run):
         for value in (False, None):
-            path = run(value)
-            assert not os.path.exists(path)
+            assert not os.path.exists(run(value))
+        assert photo_index.current() is None
 
     def test_index_incomplete_when_a_library_failed(self, run):
         def fail(*args, **kwargs):
             kwargs["failed_libraries"].add("PrimarySync")
             return 0, 0
 
-        index = PhotoIndex.load(run(True, sync_albums=fail))
+        index = PhotoIndex.load(
+            run(
+                True,
+                filters={"albums": None},
+                patches=[patch("src.sync_photos._sync_albums_by_configuration", side_effect=fail)],
+            ),
+        )
         assert not index.complete_for({"PrimarySync"})
+
+    def test_index_incomplete_when_a_download_failed(self, run):
+        failing = patch("src.photo_download_manager.download_photo_from_server", return_value=False)
+        index = PhotoIndex.load(run(True, filters={"albums": None}, patches=[failing]))
+        assert not index.complete_for({"PrimarySync"})
+
+    @pytest.mark.parametrize(
+        "filters",
+        [
+            {},  # the test config filters albums
+            {"albums": None, "extensions": ["jpg"]},
+            {"albums": None, "file_sizes": ["medium"]},
+        ],
+    )
+    def test_index_incomplete_when_the_run_was_narrowed(self, run, filters):
+        index = PhotoIndex.load(run(True, filters=filters))
+        assert not index.complete_for({"PrimarySync"})
+
+    def test_a_pass_that_raises_saves_no_index_and_clears_the_recorder(self, run):
+        boom = patch("src.sync_photos._sync_albums_by_configuration", side_effect=RuntimeError("boom"))
+        with pytest.raises(RuntimeError):
+            run(True, patches=[boom])
+        assert photo_index.current() is None

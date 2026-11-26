@@ -1,6 +1,7 @@
 """Shared Albums backup: one household copy of every shared album, with manifests."""
 
 import os
+import tempfile
 from dataclasses import dataclass
 
 
@@ -30,3 +31,37 @@ def state_file_path(filename: str) -> str:
     from src.web_signals import _config_dir
 
     return os.path.join(_config_dir(), filename)
+
+
+def atomic_write(path: str, payload: bytes) -> None:
+    """Replace ``path`` with ``payload`` so a crash leaves the old file or the new one.
+
+    The bytes are written to a temp file in the same folder and fsynced before
+    the rename, and the folder is fsynced after it (best effort, since not every
+    platform can), so a power cut cannot leave an empty file under the real name.
+
+    Args:
+        path: File to write
+        payload: Its new content
+    """
+    folder = os.path.dirname(path) or "."
+    os.makedirs(folder, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(dir=folder, prefix=".shared-albums-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
+    except BaseException:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+        raise
+    try:
+        dir_fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass

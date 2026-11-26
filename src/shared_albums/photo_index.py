@@ -3,31 +3,38 @@
 The photo pass already holds everything the index needs (capture time, name,
 kind, fingerprint, size and the path it computed), so building it costs no
 file reads. It is written only when ``photos.shared_albums`` is on; when it is
-off the recorder below is inactive and the photo pass does nothing extra.
+off there is no recorder and the photo pass does nothing extra.
 
 The file is keyed by capture second. Paths are stored relative to the photos
-destination so a moved mount does not break them.
+destination so a moved mount does not break them. Only the ``original`` and
+``full`` (the edit) files are indexed: a thumbnail or medium copy is not "the
+library copy" of anything.
 """
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import os
-import tempfile
 import threading
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
 from src import get_logger
-from src.shared_albums import state_file_path
+from src.shared_albums import atomic_write, state_file_path
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from datetime import datetime
 
 LOGGER = get_logger()
 
 INDEX_FILENAME = "photo-index.json"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+# The file sizes worth indexing, and the one that is the photo itself.
+INDEXED_VARIANTS = ("original", "full")
+ORIGINAL = "original"
 # Anything this early is a missing date (iCloudPy falls back to the epoch), not a capture time.
 _MIN_CAPTURE_SECOND = 86400
 
@@ -44,6 +51,7 @@ class Entry:
         kind: ``photo`` or ``video``
         fingerprint: Apple's fingerprint of the original, when it has one
         pixels: Width times height of the original, 0 when unknown
+        variant: Which file this is: ``original`` or ``full`` (the edit)
     """
 
     library: str
@@ -53,6 +61,7 @@ class Entry:
     kind: str
     fingerprint: str | None
     pixels: int
+    variant: str = ORIGINAL
 
 
 class PhotoIndex:
@@ -75,13 +84,14 @@ class PhotoIndex:
         kind: str,
         fingerprint: str | None,
         pixels: int,
+        variant: str = ORIGINAL,
     ) -> None:
         """Record one library file. Adding the same library and path again is a no-op."""
         key = (library, path)
         if key in self._seen:
             return
         self._seen.add(key)
-        self._insert(Entry(library, path, int(taken.timestamp()), stem, kind, fingerprint, pixels))
+        self._insert(Entry(library, path, int(taken.timestamp()), stem, kind, fingerprint, pixels, variant))
 
     def _insert(self, entry: Entry) -> None:
         """Put an entry into both lookups."""
@@ -89,13 +99,15 @@ class PhotoIndex:
         if entry.fingerprint:
             self._by_fingerprint.setdefault(entry.fingerprint, []).append(entry)
 
-    def by_fingerprint(self, fingerprint: str) -> list[Entry]:
-        """Entries whose original has this fingerprint."""
-        return list(self._by_fingerprint.get(fingerprint, []))
+    def by_fingerprint(self, fingerprint: str, variant: str | None = None) -> list[Entry]:
+        """Entries whose original has this fingerprint; ``variant="original"`` skips edits."""
+        found = self._by_fingerprint.get(fingerprint, [])
+        return [e for e in found if variant is None or e.variant == variant]
 
-    def by_second(self, second: int) -> list[Entry]:
-        """Entries captured in this whole second."""
-        return list(self._by_second.get(second, []))
+    def by_second(self, second: int, variant: str | None = None) -> list[Entry]:
+        """Entries captured in this whole second; ``variant="original"`` skips edits."""
+        found = self._by_second.get(second, [])
+        return [e for e in found if variant is None or e.variant == variant]
 
     def entries(self) -> list[Entry]:
         """Every entry, in capture order."""
@@ -110,20 +122,10 @@ class PhotoIndex:
         return set(libraries) <= self._complete
 
     def save(self) -> None:
-        """Write the index atomically (temp file, then rename)."""
+        """Write the index atomically."""
         entries = {str(second): [asdict(e) for e in found] for second, found in sorted(self._by_second.items())}
         data = {"version": FORMAT_VERSION, "complete": sorted(self._complete), "entries": entries}
-        folder = os.path.dirname(self.path) or "."
-        os.makedirs(folder, exist_ok=True)
-        fd, temp_path = tempfile.mkstemp(dir=folder, prefix=".photo-index-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, separators=(",", ":"))
-            os.replace(temp_path, self.path)
-        except BaseException:
-            if os.path.exists(temp_path):
-                os.unlink(temp_path)
-            raise
+        atomic_write(self.path, json.dumps(data, separators=(",", ":")).encode("utf-8"))
 
     @classmethod
     def load(cls, path: str) -> PhotoIndex | None:
@@ -140,7 +142,7 @@ class PhotoIndex:
                     entry = Entry(**raw)
                     index._seen.add((entry.library, entry.path))
                     index._insert(entry)
-        except OSError, ValueError, KeyError, TypeError, AttributeError:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
         return index
 
@@ -150,79 +152,117 @@ def default_path() -> str:
     return state_file_path(INDEX_FILENAME)
 
 
-# The photo pass records into one index at a time. Photos are collected one at
-# a time on the sync thread, but the lock keeps the recorder safe regardless.
-_LOCK = threading.Lock()
-_ACTIVE: PhotoIndex | None = None
-_ROOT: str | None = None
-_LIBRARY: str | None = None
-
-
-def start_pass(index: PhotoIndex | None, root: str | None = None) -> None:
-    """Begin a photo pass. ``None`` makes recording a no-op (the setting is off).
-
-    Args:
-        index: Index to fill, or None
-        root: Photos destination; recorded paths are stored relative to it
-    """
-    global _ACTIVE, _ROOT, _LIBRARY
-    with _LOCK:
-        _ACTIVE, _ROOT, _LIBRARY = index, root, None
-
-
-def set_library(library: str) -> None:
-    """Name the library the photos recorded next belong to."""
-    global _LIBRARY
-    _LIBRARY = library
-
-
 def _pixels(photo) -> int:
     """Width times height of the original, 0 when iCloud does not say."""
     try:
         width, height = photo.dimensions
         return int(width) * int(height)
-    except KeyError, TypeError, ValueError:
+    except (KeyError, TypeError, ValueError):
         return 0
 
 
-def record_photo(photo, file_size: str, path: str) -> None:
-    """Record a library photo the pass has just seen, existing or new.
+class Recorder:
+    """Fills a photo index during one photo pass.
 
-    Does nothing when no pass is recording. The paired video of a Live Photo is
-    not a photo of its own and is skipped, as is anything without a capture time.
-    Never raises: a record the index cannot read is simply not matched.
+    One recorder belongs to one pass. It remembers which libraries had a
+    download fail, and whether the pass was narrowed by filters, because
+    either means the index cannot vouch for a library's completeness.
     """
-    index = _ACTIVE
-    if index is None or _LIBRARY is None or file_size.startswith("live_video_"):
-        return
-    try:
-        taken = photo.created
-        if taken.timestamp() < _MIN_CAPTURE_SECOND:
+
+    def __init__(self, index: PhotoIndex, root: str | None = None):
+        """Create a recorder.
+
+        Args:
+            index: Index to fill
+            root: Photos destination; recorded paths are stored relative to it
+        """
+        self.index = index
+        self.root = root
+        self.library: str | None = None
+        # Set when filters (albums, extensions, sizes without the original)
+        # mean the pass did not see every photo of a library.
+        self.narrowed = False
+        self._failed: set[str] = set()
+        self._lock = threading.Lock()
+
+    def set_library(self, library: str) -> None:
+        """Name the library the photos collected next belong to."""
+        self.library = library
+
+    def note_failure(self, library: str | None) -> None:
+        """A download in ``library`` failed, so that library is not complete."""
+        if library is not None:
+            with self._lock:
+                self._failed.add(library)
+
+    def record(self, photo, file_size: str, path: str, library: str | None = None) -> None:
+        """Record a library file that is on disk and verified.
+
+        Only the original and the edit are indexed. Nothing is recorded for a
+        photo without a capture time. Never raises: a record the index cannot
+        read is simply not matched.
+
+        Args:
+            photo: Photo object from iCloudPy
+            file_size: The size variant the file is
+            path: The file's path as the photo pass computed it
+            library: Library it belongs to (defaults to the current one)
+        """
+        library = library or self.library
+        if library is None or file_size not in INDEXED_VARIANTS:
             return
-        fields = photo._master_record["fields"]  # noqa: SLF001 - no public accessor for the fingerprint
-        fingerprint = (fields.get("resOriginalFingerprint") or {}).get("value")
-        stem = os.path.splitext(photo.filename)[0]
-        kind = "video" if photo.item_type == "movie" else "photo"
-        rel = os.path.relpath(path, _ROOT) if _ROOT else path
-        with _LOCK:
-            index.add(_LIBRARY, rel, taken, stem, kind, fingerprint, _pixels(photo))
-    except KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError:
-        LOGGER.debug("Photo index: skipped a photo whose details could not be read.")
+        try:
+            taken = photo.created
+            if taken.timestamp() < _MIN_CAPTURE_SECOND:
+                return
+            fields = photo._master_record["fields"]  # noqa: SLF001 - no public accessor for the fingerprint
+            fingerprint = (fields.get("resOriginalFingerprint") or {}).get("value")
+            stem = os.path.splitext(photo.filename)[0]
+            kind = "video" if photo.item_type == "movie" else "photo"
+            rel = os.path.relpath(path, self.root) if self.root else path
+            with self._lock:
+                self.index.add(library, rel, taken, stem, kind, fingerprint, _pixels(photo), file_size)
+        except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError):
+            LOGGER.debug("Photo index: skipped a photo whose details could not be read.")
+
+    def finish(self, libraries: list[str], not_finished: set[str]) -> None:
+        """End a successful pass: mark the libraries it completed, and save.
+
+        A library counts as complete only if it did not fail or still index,
+        no download in it failed, and the pass was not narrowed by filters.
+
+        Args:
+            libraries: Libraries the pass synced
+            not_finished: Those among them that failed or are still being indexed
+        """
+        done = set() if self.narrowed else {n for n in libraries if n not in not_finished and n not in self._failed}
+        self.index.mark_complete(done)
+        try:
+            self.index.save()
+        except OSError as e:
+            LOGGER.warning(f"Could not write the photo index: {e!s}")
 
 
-def finish_pass(libraries: list[str], not_finished: set[str]) -> None:
-    """End a pass: mark the libraries it finished, save, and stop recording.
+_CURRENT: contextvars.ContextVar[Recorder | None] = contextvars.ContextVar("shared_albums_recorder", default=None)
 
-    Args:
-        libraries: Libraries the pass synced
-        not_finished: Those among them that failed or are still being indexed
-    """
-    index = _ACTIVE
-    start_pass(None)
-    if index is None:
-        return
-    index.mark_complete({name for name in libraries if name not in not_finished})
+
+def current() -> Recorder | None:
+    """The recorder of the photo pass running in this context, if any."""
+    return _CURRENT.get()
+
+
+@contextlib.contextmanager
+def recording(recorder: Recorder | None) -> Iterator[None]:
+    """Make ``recorder`` current for a photo pass, and clear it afterwards, even on error."""
+    token = _CURRENT.set(recorder)
     try:
-        index.save()
-    except OSError as e:
-        LOGGER.warning(f"Could not write the photo index: {e!s}")
+        yield
+    finally:
+        _CURRENT.reset(token)
+
+
+def set_library(library: str) -> None:
+    """Name the library being synced, for the current recorder. No-op when off."""
+    recorder = current()
+    if recorder is not None:
+        recorder.set_library(library)

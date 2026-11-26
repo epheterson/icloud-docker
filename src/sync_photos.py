@@ -376,6 +376,29 @@ def remove_obsolete(destination_path, files):
 
 
 def sync_photos(config, photos):
+    """Sync all photos, building the Shared Albums photo index on the way when that is on.
+
+    The recorder is current only for the duration of the pass and is cleared
+    even if the pass raises; the index is saved only when the pass completes.
+
+    Args:
+        config: Configuration dictionary
+        photos: Photos object from iCloudPy
+
+    Returns:
+        Tuple of (total_successful, total_failed) download counts
+    """
+    recorder = None
+    if config_parser.get_photos_shared_albums(config=config) is not None:
+        recorder = photo_index.Recorder(
+            photo_index.PhotoIndex(photo_index.default_path()),
+            root=config_parser.prepare_photos_destination(config=config),
+        )
+    with photo_index.recording(recorder):
+        return _sync_photos(config, photos, recorder)
+
+
+def _sync_photos(config, photos, recorder):
     """Sync all photos.
 
     Main orchestration function that coordinates the entire photo sync process.
@@ -385,6 +408,7 @@ def sync_photos(config, photos):
     Args:
         config: Configuration dictionary
         photos: Photos object from iCloudPy
+        recorder: Photo index recorder, or None when Shared Albums is off
 
     Returns:
         Tuple of (total_successful, total_failed) download counts
@@ -434,13 +458,9 @@ def sync_photos(config, photos):
         bool(filters.get("fallback_to_original")) and "original" not in file_sizes,
     )
     files = set()
-    # The photo index is built only for Shared Albums; off, recording is a no-op.
-    photo_index.start_pass(
-        photo_index.PhotoIndex(photo_index.default_path())
-        if config_parser.get_photos_shared_albums(config=config) is not None
-        else None,
-        root=destination_path,
-    )
+    if recorder is not None:
+        # Filters that hide some photos of a library mean the index cannot vouch for it.
+        recorder.narrowed = bool(filters["albums"] or filters["extensions"]) or "original" not in file_sizes
     download_all = config_parser.get_photos_all_albums(config=config)
     use_hardlinks = config_parser.get_photos_use_hardlinks(config=config)
     libraries = filters["libraries"] if filters["libraries"] is not None else photos.libraries
@@ -565,7 +585,8 @@ def sync_photos(config, photos):
                 recycle_bin=bin_,
             )
 
-    photo_index.finish_pass(libraries, failed_libraries | indexing_libraries)
+    if recorder is not None:
+        recorder.finish(libraries, failed_libraries | indexing_libraries)
     log_download_summary()
     return total_successful, total_failed
 
