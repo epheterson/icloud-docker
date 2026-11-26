@@ -136,7 +136,7 @@ class TestWriteIfChanged:
         path = str(tmp_path / "Beach Week.json")
         write_if_changed(path, build_manifest(_album(), [], ["main"]))
         before = open(path, "rb").read()
-        with patch("src.shared_albums.manifest.os.replace", side_effect=OSError("disk full")), pytest.raises(OSError):
+        with patch("os.replace", side_effect=OSError("disk full")), pytest.raises(OSError):
             write_if_changed(path, build_manifest(_album(), _items(), ["main"]))
         assert open(path, "rb").read() == before
         assert os.listdir(tmp_path) == ["Beach Week.json"]
@@ -213,7 +213,7 @@ class TestReadItems:
     def test_corrupt_manifest_that_cannot_be_moved_still_gives_none(self, tmp_path, caplog):
         path = tmp_path / "Beach Week.json"
         path.write_text("{not json")
-        with patch("src.shared_albums.manifest.os.replace", side_effect=OSError("read-only")):
+        with patch("os.replace", side_effect=OSError("read-only")):
             assert read_items(str(path)) is None
         assert "Could not set the unreadable manifest aside" in caplog.text
 
