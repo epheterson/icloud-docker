@@ -44,6 +44,7 @@ Photos sync is purely a download system. It writes to the local filesystem at th
 | `create_hardlink_registry(...)` | Create registry for cross-album dedup |
 | `remove_obsolete_files(destination, tracked, ...)` | Delete local files absent from the run's tracked set; refuses above `obsolete_delete_limit_percent` |
 | `log_download_summary()` | Log the run's count of transfers that could not be verified |
+| `photo_index.start_pass(index, root)` / `record_photo(photo, size, path)` / `finish_pass(libraries, not_finished)` | With `photos.shared_albums` on, record each library photo the pass sees (existing or new) into `/config/photo-index.json`; every call is a no-op when it is off |
 
 ## File Size Variants
 
@@ -62,6 +63,7 @@ Photos sync is purely a download system. It writes to the local filesystem at th
 
 - All file paths MUST be NFC-normalized with `unicodedata.normalize("NFC", path)`
 - `use_hardlinks` mode requires `all_albums: true`
+- `photo-index.json` is built only when `photos.shared_albums` is on, from data the pass already holds (no file reads). A library that failed or is still indexing is not marked complete, and `PhotoIndex.complete_for()` is how later steps know whether it can be trusted for deletes
 - `HardlinkRegistry` tracks hardlinks across albums to prevent duplicates
 - `folder_format` uses strftime patterns (e.g., `"%Y/%m"`)
 - `enumeration_chunk_size` bounds peak download-task memory (default 1000 photos/chunk); an album-pass set of `(master, asset)` IDs prevents a duplicate paged entry from queuing the same asset again, including after a chunk drains. Distinct edits that share a master remain separate. The ID set grows with queued assets, not with downloaded task objects. The download buffer also drains once its oldest task is `BUFFERED_DOWNLOAD_MAX_AGE_SEC` old (10 minutes, checked between photos, so best effort; the URL refresh covers what still expires), because download URLs expire ~30-40 minutes after the listing that returned them and, on a mostly backed-up library, pending downloads trickle in across the whole walk

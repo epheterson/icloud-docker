@@ -17,6 +17,7 @@ from src.download_report import log_download_summary, reset_download_report
 from src.hardlink_registry import create_hardlink_registry
 from src.photo_cleanup_utils import remove_obsolete_files
 from src.photo_path_utils import version_record_id
+from src.shared_albums import photo_index
 
 # Configure icloudpy logging immediately after import
 configure_icloudpy_logging()
@@ -433,6 +434,13 @@ def sync_photos(config, photos):
         bool(filters.get("fallback_to_original")) and "original" not in file_sizes,
     )
     files = set()
+    # The photo index is built only for Shared Albums; off, recording is a no-op.
+    photo_index.start_pass(
+        photo_index.PhotoIndex(photo_index.default_path())
+        if config_parser.get_photos_shared_albums(config=config) is not None
+        else None,
+        root=destination_path,
+    )
     download_all = config_parser.get_photos_all_albums(config=config)
     use_hardlinks = config_parser.get_photos_use_hardlinks(config=config)
     libraries = filters["libraries"] if filters["libraries"] is not None else photos.libraries
@@ -557,6 +565,7 @@ def sync_photos(config, photos):
                 recycle_bin=bin_,
             )
 
+    photo_index.finish_pass(libraries, failed_libraries | indexing_libraries)
     log_download_summary()
     return total_successful, total_failed
 
@@ -740,6 +749,7 @@ def _sync_all_photos_first_for_hardlinks(
         Tuple of (total_successful, total_failed) download counts
     """
     for library in libraries:
+        photo_index.set_library(library)
         try:
             if library == "PrimarySync" and "All Photos" in photos.libraries[library].albums:
                 LOGGER.info("Syncing 'All Photos' album first for hard link reference...")
@@ -798,6 +808,7 @@ def _sync_albums_by_configuration(
     """
     total_successful, total_failed = 0, 0
     for library in libraries:
+        photo_index.set_library(library)
         try:
             _signal_library("record_library_started", library)
             lib_dest = _library_destination(destination_path, library, library_destinations or {})

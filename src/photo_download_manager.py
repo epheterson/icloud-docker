@@ -25,6 +25,7 @@ from src.photo_path_utils import (
     rename_legacy_file_if_exists,
     version_record_id,
 )
+from src.shared_albums import photo_index
 
 LOGGER = get_logger()
 
@@ -310,6 +311,7 @@ def collect_download_task(
     from src.photo_file_utils import check_photo_exists
 
     if check_photo_exists(photo, file_size, photo_path):
+        photo_index.record_photo(photo, file_size, photo_path)
         if files is not None:
             with files_lock:
                 files.add(photo_path)
@@ -365,11 +367,13 @@ def collect_download_task(
             f"using suffix path {photo_path} to preserve both photos.",
         )
         if check_photo_exists(photo, file_size, photo_path):
+            photo_index.record_photo(photo, file_size, photo_path)
             if files is not None:
                 with files_lock:
                     files.add(photo_path)
             return None
 
+    photo_index.record_photo(photo, file_size, photo_path)
     if claimed_paths is not None:
         claimed_paths.add(photo_path)
 
