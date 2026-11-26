@@ -1,0 +1,254 @@
+"""The Shared Albums step: one pass after the photo pass.
+
+Reads which albums changed, lists only those, plans one file per photo
+against the photo index, downloads what is missing, and writes a manifest per
+album. It never deletes anything: an album or photo Apple drops stays on disk
+and is marked ``removed`` in its manifest, and a listing or download that fails
+leaves that album exactly as it was, to be tried again next cycle.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+from src import config_parser, get_logger
+from src.shared_albums import SHARED_ALBUMS_FOLDER, photo_index
+from src.shared_albums import plan as planning
+from src.shared_albums.download import download
+from src.shared_albums.listing import Listing, list_changes
+from src.shared_albums.manifest import (
+    ManifestItem,
+    build_manifest,
+    mark_removed,
+    read_items,
+    repoint_manifest,
+    write_if_changed,
+)
+from src.shared_albums.state import AlbumState, SharedAlbumsState, assign_folder, rename_on_disk
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+LOGGER = get_logger()
+
+# This container's own account. Household members join in a later change.
+_SUBSCRIBERS = ["main"]
+_missing_service_logged = False
+
+
+@dataclass(frozen=True)
+class SharedAlbumsResult:
+    """What one cycle did.
+
+    Attributes:
+        albums: Albums Apple lists (excluded ones not counted)
+        new: Photos downloaded this cycle
+        failed: Albums that could not be listed plus files that could not be downloaded
+    """
+
+    albums: int
+    new: int
+    failed: int
+
+
+def _iso(moment: datetime | None) -> str | None:
+    """An album's creation time as stored in state and manifests, or None."""
+    if moment is None:
+        return None
+    return (moment if moment.tzinfo else moment.replace(tzinfo=UTC)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _manifest_path(root: str, folder: str) -> str:
+    """Where an album's manifest lives, beside its folder."""
+    return os.path.join(root, f"{folder}.json")
+
+
+def _repoint_all(root: str, old_folder: str, new_folder: str) -> None:
+    """After a folder rename, repoint every manifest that has files in it.
+
+    Another album's manifest can point into this folder (it holds the one copy
+    of a photo both albums have), so all of them are looked at.
+    """
+    old_prefix = f"{SHARED_ALBUMS_FOLDER}/{old_folder}"
+    new_prefix = f"{SHARED_ALBUMS_FOLDER}/{new_folder}"
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(root, name)
+        if name.endswith(".json") and os.path.isfile(path):
+            repoint_manifest(path, old_prefix, new_prefix)
+
+
+def _register_albums(state: SharedAlbumsState, listing: Listing, root: str, today: str) -> set[str]:
+    """Bring the state up to date with what Apple lists.
+
+    New albums get a folder; a renamed album gets its folder and manifest
+    moved (and every manifest repointed), or keeps the old folder when the
+    target is taken; an album that came back loses its ``removed`` date.
+
+    Returns:
+        Guids of albums whose name changed
+    """
+    renamed: set[str] = set()
+    for album in listing.seen:
+        known = state.albums.get(album.guid)
+        created = _iso(album.created)
+        if known is None:
+            folder = assign_folder(state, album)
+            state.albums[album.guid] = AlbumState(
+                guid=album.guid,
+                name=album.name or folder,
+                folder=folder,
+                ctag=None,
+                owner=album.owner_first_name,
+                created=created,
+                added=today,
+            )
+            continue
+        known.owner = album.owner_first_name or known.owner
+        known.created = known.created or created
+        if album.guid not in listing.failed:
+            # Back again. Left as it was when the listing failed, so the next cycle still
+            # sees an album that came back and lists it.
+            known.removed = None
+        if album.name and album.name != known.name:
+            folder = assign_folder(state, album)
+            if folder != known.folder and rename_on_disk(root, known.folder, folder):
+                _repoint_all(root, known.folder, folder)
+                known.folder = folder
+            known.name = album.name
+            renamed.add(album.guid)
+    return renamed
+
+
+def _current_items(state: SharedAlbumsState, root: str) -> dict[str, list[ManifestItem]]:
+    """Each known album's manifest items; an album without a usable manifest has none."""
+    items: dict[str, list[ManifestItem]] = {}
+    for guid, album in state.albums.items():
+        items[guid] = read_items(_manifest_path(root, album.folder)) or []
+    return items
+
+
+def _files_that_exist(items: Iterable[ManifestItem], photos_root: str) -> list[ManifestItem]:
+    """Only items whose album-folder file is really on disk, so a deleted file is fetched again."""
+    return [item for item in items if item.file and os.path.isfile(os.path.join(photos_root, item.file))]
+
+
+def _apply_failures(items: list[ManifestItem], failed_paths: set[str]) -> tuple[list[ManifestItem], bool]:
+    """Say honestly in the manifest that a file did not arrive.
+
+    Returns:
+        The items with failed files set to None, and whether any failed
+    """
+    fixed = []
+    failed = False
+    for item in items:
+        file = None if item.file in failed_paths else item.file
+        live = None if item.live_video in failed_paths else item.live_video
+        if (file, live) != (item.file, item.live_video):
+            failed = True
+            item = replace(item, file=file, live_video=live)  # noqa: PLW2901
+        fixed.append(item)
+    return fixed, failed
+
+
+def _write_manifest(
+    state: SharedAlbumsState,
+    guid: str,
+    items: list[ManifestItem],
+    old_items: list[ManifestItem],
+    root: str,
+    today: str,
+) -> None:
+    """Write an album's manifest: its current items, then the ones it lost (marked removed)."""
+    vanished = mark_removed(old_items, {item.id for item in items}, today)
+    album = state.albums[guid]
+    write_if_changed(_manifest_path(root, album.folder), build_manifest(album, [*items, *vanished], _SUBSCRIBERS))
+
+
+def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbumsResult | None:
+    """Back up the household's Shared Albums.
+
+    Args:
+        config: Configuration dictionary
+        api: The signed-in iCloud service (``api.shared_albums`` needs a recent icloudpy)
+        photos_root: The photos destination
+
+    Returns:
+        The result, or None when the setting is off or the service is not there.
+        An error that stops the whole cycle (the album list cannot be read) is raised.
+    """
+    global _missing_service_logged
+    settings = config_parser.get_photos_shared_albums(config=config)
+    if settings is None:
+        return None
+    service = getattr(api, "shared_albums", None)
+    if service is None:
+        if not _missing_service_logged:
+            LOGGER.warning("Shared Albums is on, but this iCloudPy is too old to read them; update iCloudPy to use it.")
+            _missing_service_logged = True
+        return None
+
+    root = os.path.join(photos_root, SHARED_ALBUMS_FOLDER)
+    state = SharedAlbumsState.load(manifests_root=root)
+    index = photo_index.PhotoIndex.load(photo_index.default_path())
+    listing = list_changes(service, state, settings.exclude)
+    today = datetime.now(UTC).date().isoformat()
+
+    renamed = _register_albums(state, listing, root, today)
+    old_items = _current_items(state, root)
+    existing = planning.known_from_items(
+        item for items in old_items.values() for item in _files_that_exist(items, photos_root)
+    )
+    names = {
+        album.owner_person_id: album.owner_first_name
+        for album in listing.seen
+        if getattr(album, "owner_person_id", None) and album.owner_first_name
+    }
+    plan = planning.plan(listing.relisted, state, index, existing, root=photos_root, names=names)
+    result = download(
+        plan,
+        photos_root,
+        max_threads=config_parser.get_app_max_threads(config),
+        timeout=config_parser.get_photos_request_timeout(config),
+    )
+    failed_paths = {item.rel_path for item in result.failed}
+
+    by_guid = {album.guid: album for album in listing.seen}
+    for guid, items in plan.items.items():
+        items, incomplete = _apply_failures(items, failed_paths)  # noqa: PLW2901
+        _write_manifest(state, guid, items, old_items[guid], root, today)
+        # A tag is saved only for an album that arrived whole, so a failure is retried.
+        if not incomplete:
+            state.albums[guid].ctag = by_guid[guid].ctag
+    for guid in renamed - set(plan.items):
+        _write_manifest(state, guid, old_items[guid], old_items[guid], root, today)
+    for guid in listing.gone:
+        # Apple dropped the album. Its folder and manifest stay, with all three dates.
+        state.albums[guid].removed = today
+        _write_manifest(state, guid, [], old_items[guid], root, today)
+
+    nothing_failed = not listing.failed and not result.failed
+    if nothing_failed:
+        state.rootctag = listing.rootctag
+    state.save()
+
+    new = sum(1 for item in plan.downloads if item.version == "original" and item.rel_path not in failed_paths)
+    outcome = SharedAlbumsResult(albums=len(listing.seen), new=new, failed=len(listing.failed) + len(result.failed))
+    _publish(outcome)
+    return outcome
+
+
+def _publish(outcome: SharedAlbumsResult) -> None:
+    """Tell the dashboard, best effort: a dashboard write must never affect the backup."""
+    try:
+        from src import web_signals
+
+        web_signals.record_shared_albums(albums=outcome.albums, new=outcome.new, failed=outcome.failed)
+    except Exception as e:  # noqa: BLE001 - reporting must not break syncing
+        LOGGER.debug(f"web_signals: record_shared_albums raised: {e!s}")

@@ -487,6 +487,8 @@ photos:
   # shared_albums: {exclude: ["Beach Week"]} # every album except these
 ```
 
+Shared Albums needs an iCloudPy that provides `shared_albums`; with an older one the step logs that once and does nothing. The first run lists every album once, which can take a while; later cycles read each album's change tag and list only the albums that changed. The step never deletes: an album or photo that disappears from iCloud stays on disk and is marked `removed` in its manifest.
+
 While this is on, the photo pass also writes `photo-index.json` beside the other state files in `/config`, a list of your library photos used to recognise album photos you already have. It reads no files and adds no network calls.
 
 ### Streaming Album Enumeration (Memory Optimization)

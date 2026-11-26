@@ -51,4 +51,58 @@ class FakeAsset:
             data = self.body(version)
         else:
             data = self.body
-        return SimpleNamespace(raw=io.BytesIO(data), status_code=200, headers={"Content-Length": str(self.content_length or len(data))})
+        return SimpleNamespace(
+            raw=io.BytesIO(data),
+            status_code=200,
+            headers={"Content-Length": str(self.content_length or len(data))},
+        )
+
+
+class FakeSharedAlbum:
+    """Stands in for ``SharedAlbum``."""
+
+    def __init__(
+        self,
+        guid,
+        name="Beach Week",
+        ctag="t1",
+        assets=(),
+        owner_first_name="Sam",
+        owner_person_id="person-sam",
+        created=TAKEN,
+        error=None,
+    ):
+        self.guid = guid
+        self.name = name
+        self.ctag = ctag
+        self.owner_first_name = owner_first_name
+        self.owner_person_id = owner_person_id
+        self.created = created
+        self.error = error
+        self.assets_list = list(assets)
+        self.listed = 0
+
+    def assets(self, page_size=500):
+        self.listed += 1
+        yield from self.assets_list[:1]
+        if self.error:
+            raise self.error
+        yield from self.assets_list[1:]
+
+
+class FakeSharedStreams:
+    """Stands in for ``SharedStreamsService``; ``albums`` can be changed between cycles."""
+
+    def __init__(self, albums, rootctag="r1", changed_ids=()):
+        self.albums = albums
+        self.rootctag = rootctag
+        self.changed_ids = set(changed_ids)
+        self.error = None
+
+    def changes(self, rootctag=None):
+        if self.error:
+            raise self.error
+        return SimpleNamespace(albums=self.albums, rootctag=self.rootctag, changed_ids=self.changed_ids)
+
+    def views(self, albums):
+        pass

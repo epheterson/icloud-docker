@@ -798,6 +798,7 @@ def _perform_photos_sync(config, api, sync_state: SyncState, photos_sync_interva
         finally:
             _publish_running("photos", False)
         LOGGER.info("Photos synced")
+        _perform_shared_albums(config, api, destination_path)
 
         # Count files after sync
         files_after = set()
@@ -863,6 +864,21 @@ def _perform_photos_sync(config, api, sync_state: SyncState, photos_sync_interva
         sync_state.photos_time_remaining = photos_sync_interval
         return stats
     return None
+
+
+def _perform_shared_albums(config, api, photos_destination: str) -> None:
+    """Back up Shared Albums after the photo pass, when ``photos.shared_albums`` is on.
+
+    Runs in its own try: whatever goes wrong here is logged and never fails the
+    photo pass that has just succeeded. The log carries the error's type only;
+    the detail can hold a URL.
+    """
+    try:
+        from src.shared_albums.step import sync_shared_albums
+
+        sync_shared_albums(config, api, photos_destination)
+    except Exception as e:  # noqa: BLE001 - the photo pass must not fail because of this step
+        LOGGER.warning(f"Shared Albums could not run this cycle ({type(e).__name__}); it will try again next cycle.")
 
 
 def _perform_dry_run(config, api, check_files: int | None = None) -> None:
