@@ -121,7 +121,7 @@ def second_of_iso(text: str | None) -> int | None:
         return None
 
 
-def _same_name(left: str, right: str) -> bool:
+def same_name(left: str, right: str) -> bool:
     """File name stems compare as NFC text, ignoring case."""
     return unicodedata.normalize("NFC", left).casefold() == unicodedata.normalize("NFC", right).casefold()
 
@@ -220,7 +220,7 @@ class Library:
             found = [
                 e
                 for e in self.usable(self.index.by_second(second, variant="original"))
-                if e.kind == kind and _same_name(e.stem, stem)
+                if e.kind == kind and same_name(e.stem, stem)
             ]
             if found:
                 return self.best(found), MATCH_TIME_AND_NAME
@@ -235,13 +235,13 @@ class Library:
         if self.index is None or second is None:
             return []
         same_second = [e for e in self.usable(self.index.by_second(second, variant="original")) if e.kind == kind]
-        found = [e for e in same_second if not _same_name(e.stem, stem)]
+        found = [e for e in same_second if not same_name(e.stem, stem)]
         for hours in range(1, _MAX_HOUR_SHIFT + 1):
             for shifted in (second - hours * 3600, second + hours * 3600):
                 found.extend(
                     e
                     for e in self.usable(self.index.by_second(shifted, variant="original"))
-                    if e.kind == kind and _same_name(e.stem, stem)
+                    if e.kind == kind and same_name(e.stem, stem)
                 )
         return sorted(found, key=lambda e: (-e.pixels, e.path))[:_MAX_UNSURE]
 

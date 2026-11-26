@@ -132,9 +132,10 @@ class TestRemoval:
         result, _ = scene.run({"A1": [item]})
         assert result.removed == 1
 
-    def test_a_visual_check_that_said_yes_matches_but_one_that_said_no_or_nothing_does_not(self, tmp_path):
+    def test_a_time_zone_shifted_copy_that_looks_the_same_matches_but_one_that_said_no_or_nothing_does_not(self, tmp_path):
         scene = Scene(tmp_path, library_copy=False)
-        scene.add_library_copy(stem="DSC_0001", fingerprint="other", asset_id="L9")  # same second, another name
+        # Same name, a whole number of hours apart: a time zone, not a different photo.
+        scene.add_library_copy(taken=TAKEN + timedelta(hours=7), fingerprint="other", asset_id="L9")
         assert scene.run()[0].removed == 0
         scene.state.pairs["S1|L9"] = False
         assert scene.run()[0].removed == 0
@@ -142,6 +143,31 @@ class TestRemoval:
         result, items = scene.run()
         assert result.removed == 1
         assert items["A1"][0].match == "looked the same"
+
+    def test_a_burst_that_looks_alike_never_lets_the_album_copy_go(self, tmp_path):
+        # Same capture second, another name: burst frames look alike, so a look never decides.
+        scene = Scene(tmp_path, library_copy=False)
+        scene.add_library_copy(stem="DSC_0001", fingerprint="other", asset_id="L9")
+        scene.state.pairs["S1|L9"] = True
+        result, items = scene.run()
+        assert result.removed == 0
+        assert scene.exists(STILL)
+        item = items["A1"][0]
+        assert (item.file, item.in_library, item.match) == (STILL, False, "possible duplicate")
+        assert result.changed == {"A1"}
+        # Said once: the hint is already there, so nothing changes the next time.
+        again, _ = scene.run(items)
+        assert again.changed == set()
+
+    def test_minutes_apart_or_another_name_is_not_a_time_zone(self, tmp_path):
+        scene = Scene(tmp_path, library_copy=False)
+        scene.add_library_copy(taken=TAKEN + timedelta(hours=3, minutes=1), asset_id="L9", fingerprint="other")
+        scene.add_library_copy(
+            taken=TAKEN + timedelta(hours=3), stem="DSC_0001", path="Sam/other.HEIC", asset_id="L8", fingerprint="o2",
+        )
+        scene.state.pairs["S1|L9"] = True
+        scene.state.pairs["S1|L8"] = True
+        assert scene.run()[0].removed == 0
 
     def test_a_verdict_for_another_pair_does_not_count(self, tmp_path):
         scene = Scene(tmp_path, library_copy=False)

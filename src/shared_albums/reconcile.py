@@ -17,7 +17,11 @@ here and every one of them has to hold:
   size it was downloaded at, and is inside the Shared Albums folder;
 - every manifest item that points at it matches a library ``original`` by
   fingerprint (when ``MATCH_BY_FINGERPRINT``), by capture second and name, or by
-  a visual check that already said yes;
+  a visual check that already said yes and where the library copy has the same
+  name and a capture time off by whole hours (a time zone). A look alone never
+  decides otherwise: burst frames taken in one second look alike and are different
+  photos, so a same-second look-alike with another name only leaves the manifest
+  item marked ``possible duplicate``;
 - that library file is there, is a regular file and is not empty, checked now;
 - ``safe`` is true: the photo index covers every library that is backed up, with
   none failed or still being indexed;
@@ -35,8 +39,8 @@ from typing import TYPE_CHECKING, Any
 
 from src import get_logger
 from src.shared_albums import SHARED_ALBUMS_FOLDER
-from src.shared_albums.manifest import MATCH_LOOKED_THE_SAME
-from src.shared_albums.plan import Library, second_of_iso
+from src.shared_albums.manifest import MATCH_LOOKED_THE_SAME, MATCH_POSSIBLE_DUPLICATE
+from src.shared_albums.plan import Library, same_name, second_of_iso
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -57,6 +61,7 @@ class Match:
 
     entry: Entry
     how: str
+    removes: bool = True
 
 
 @dataclass
@@ -87,10 +92,18 @@ def _match(item: ManifestItem, library: Library, state: SharedAlbumsState) -> Ma
     found = library.match(item.fingerprint, second, stem, kind)
     if found is not None:
         return Match(*found)
+    hint = None
     for entry in library.unsure(second, stem, kind):
         if entry.asset_id and state.pairs.get(f"{item.id}|{entry.asset_id}") is True:
-            return Match(entry, MATCH_LOOKED_THE_SAME)
-    return None
+            if _is_time_zone_shift(entry, second, stem):
+                return Match(entry, MATCH_LOOKED_THE_SAME)
+            hint = Match(entry, MATCH_POSSIBLE_DUPLICATE, removes=False)
+    return hint
+
+
+def _is_time_zone_shift(entry: Entry, second: int | None, stem: str) -> bool:
+    """Whether a library copy is this photo with its capture time moved by whole hours: same name, not same second."""
+    return second is not None and entry.taken != second and (entry.taken - second) % 3600 == 0 and same_name(entry.stem, stem)
 
 
 def _is_ours_to_remove(root: str, path: str, state: SharedAlbumsState, just_written: Collection[str]) -> bool:
@@ -182,7 +195,11 @@ def reconcile(  # noqa: PLR0913 - one argument per guard
 
     for path, refs in stills.items():
         found = [matches[ref] for ref in refs]
-        if any(m is None for m in found):
+        for ref, m in zip(refs, found, strict=True):
+            if m is not None and not m.removes and items[ref[0]][ref[1]].match is None:
+                items[ref[0]][ref[1]] = replace(items[ref[0]][ref[1]], match=m.how)
+                result.changed.add(ref[0])
+        if any(m is None or not m.removes for m in found):
             continue
         if not _is_unchanged(root, path, [items[g][i].size for g, i in refs]):
             continue
@@ -198,7 +215,7 @@ def reconcile(  # noqa: PLR0913 - one argument per guard
             result.changed.add(guid)
 
     for path, refs in videos.items():
-        own = [library.live_video(m.entry) if (m := matches[ref]) else None for ref in refs]
+        own = [library.live_video(m.entry) if (m := matches[ref]) and m.removes else None for ref in refs]
         if any(entry is None for entry in own) or not all(_regular_and_not_empty(root, e.path) for e in own):
             continue
         if not _remove(root, path, recycle_bin):

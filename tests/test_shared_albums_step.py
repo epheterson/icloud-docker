@@ -839,6 +839,7 @@ class TestVisualCheckEndToEnd:
     """An unsure pair (same second, another name) is settled by how the two look, then reconciled."""
 
     LIBRARY = "Sam/2025/DSC_0001.HEIC"
+    SHIFTED = "Sam/2025/IMG_5555.HEIC"
 
     @pytest.fixture
     def config(self, env):
@@ -856,29 +857,38 @@ class TestVisualCheckEndToEnd:
         service = FakeSharedStreams([album], session=session)
         return album, service, session, _api(session).photos
 
-    def _library_has_a_copy(self, env):
-        path = env.path(*self.LIBRARY.split("/"))
+    def _library_has_a_copy(self, env, library=LIBRARY, taken=TAKEN):
+        path = env.path(*library.split("/"))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
             f.write(b"original")
         index = PhotoIndex(env.index_path)
-        index.add("PrimarySync", self.LIBRARY, TAKEN, "DSC_0001", "photo", "other-fp", 12_000_000, asset_id="L1")
+        stem = os.path.splitext(os.path.basename(library))[0]
+        index.add("PrimarySync", library, taken, stem, "photo", "other-fp", 12_000_000, asset_id="L1")
         index.mark_complete({"PrimarySync"})
         index.save()
 
-    def _run(self, env, config, album, service, photos):
+    def _run(self, env, config, album, service, photos, **library):
         env.cycle(service, config, photos)  # downloads the album copy: no library copy yet
-        self._library_has_a_copy(env)
+        self._library_has_a_copy(env, **library)
         album.ctag = "t2"  # listed again, which is when the candidate pair is found
         env.cycle(service, config, photos)
 
-    def test_a_pair_that_looks_the_same_lets_the_album_copy_go(self, env, config):
+    def test_a_time_zone_shifted_pair_that_looks_the_same_lets_the_album_copy_go(self, env, config):
+        album, service, session, photos = self._scene(env, lambda jpeg, beach: jpeg(beach(), size=(80, 60)))
+        self._run(env, config, album, service, photos, library=self.SHIFTED, taken=TAKEN + timedelta(hours=7))
+        assert env.state().pairs == {"S1|L1": True}
+        item = env.manifest("Beach Week")["items"][0]
+        assert (item["file"], item["match"]) == (self.SHIFTED, "looked the same")
+        assert not os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_5555.JPG"))
+
+    def test_a_burst_frame_that_looks_the_same_keeps_the_album_copy(self, env, config):
         album, service, session, photos = self._scene(env, lambda jpeg, beach: jpeg(beach(), size=(80, 60)))
         self._run(env, config, album, service, photos)
         assert env.state().pairs == {"S1|L1": True}
         item = env.manifest("Beach Week")["items"][0]
-        assert (item["file"], item["match"]) == (self.LIBRARY, "looked the same")
-        assert not os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_5555.JPG"))
+        assert (item["file"], item["match"]) == ("Shared Albums/Beach Week/IMG_5555.JPG", "possible duplicate")
+        assert os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_5555.JPG"))
 
     def test_a_pair_that_looks_different_keeps_the_album_copy_and_is_not_checked_again(self, env, config):
         from tests.test_looks_same import _mountains
