@@ -925,7 +925,8 @@ class TestOneAlbumAtATime:
 
                 asset.download = logged_fetch
 
-        env.cycle(FakeSharedStreams([beach, hike]))
+        one_thread = {"app": {"max_threads": 1}, "photos": {"destination": env.photos, "shared_albums": True}}
+        env.cycle(FakeSharedStreams([beach, hike]), config=one_thread)
 
         assert events == [("list", "A1"), ("get", "S1"), ("get", "S2"), ("list", "A2"), ("get", "S3")]
 
