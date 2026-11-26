@@ -47,6 +47,9 @@ class ManifestItem:
         in_library: True when the file is in a household library, not the album folder
         match: How the library file was recognised; one of the ``MATCH_*`` values
         removed: Date the item vanished from the album (YYYY-MM-DD); its file stays
+        fingerprint: Apple's fingerprint of the original; with ``taken`` and ``size`` it
+            lets a later cycle recognise the same photo in another album
+        size: Size in bytes of the album's copy
     """
 
     id: str
@@ -59,12 +62,14 @@ class ManifestItem:
     in_library: bool = False
     match: str | None = None
     removed: str | None = None
+    fingerprint: str | None = None
+    size: int | None = None
 
 
 def _item_dict(item: ManifestItem) -> dict[str, Any]:
     """An item as it appears in the manifest: unset fields are left out."""
     result: dict[str, Any] = {"id": item.id, "file": item.file}
-    for name in ("added_by", "added", "taken", "kind", "live_video", "match", "removed"):
+    for name in ("added_by", "added", "taken", "kind", "live_video", "match", "removed", "fingerprint", "size"):
         value = getattr(item, name)
         if value is not None:
             result[name] = value
@@ -149,6 +154,26 @@ def read_items(path: str) -> list[ManifestItem] | None:
     if skipped:
         LOGGER.warning(f"Skipped {skipped} unreadable item(s) in a Shared Album manifest.")
     return items
+
+
+def rebase_paths(items: list[ManifestItem], old_prefix: str, new_prefix: str) -> list[ManifestItem]:
+    """Point items at a renamed folder.
+
+    Args:
+        items: Items of any album (another album's item can point into this folder)
+        old_prefix: The folder's old path, relative to the photos destination
+        new_prefix: Its new path
+
+    Returns:
+        The items with ``file`` and ``live_video`` rewritten where they were under ``old_prefix``
+    """
+
+    def rebase(path: str | None) -> str | None:
+        if path is not None and path.startswith(old_prefix + "/"):
+            return new_prefix + path[len(old_prefix) :]
+        return path
+
+    return [replace(item, file=rebase(item.file), live_video=rebase(item.live_video)) for item in items]
 
 
 def write_if_changed(path: str, manifest: dict[str, Any]) -> bool:

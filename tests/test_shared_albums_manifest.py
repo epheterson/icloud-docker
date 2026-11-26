@@ -15,6 +15,7 @@ from src.shared_albums.manifest import (
     mark_removed,
     read_items,
     read_manifest,
+    rebase_paths,
     write_if_changed,
 )
 from src.shared_albums.state import AlbumState
@@ -234,3 +235,32 @@ class TestReadItems:
         path = tmp_path / "m.json"
         path.write_text(json.dumps({"items": [{"id": "S1", "file": None, "later": 1}]}))
         assert read_items(str(path)) == [ManifestItem(id="S1", file=None)]
+
+
+class TestRecognitionKeys:
+    def test_fingerprint_and_size_are_written_and_read_back(self, tmp_path):
+        item = ManifestItem(id="S1", file="Shared Albums/Beach Week/a.JPG", fingerprint="fp-beach-1", size=0)
+        manifest = build_manifest(_album(), [item], ["main"])
+        assert manifest["items"][0]["fingerprint"] == "fp-beach-1"
+        assert manifest["items"][0]["size"] == 0, "a zero size is still written"
+        path = str(tmp_path / "m.json")
+        write_if_changed(path, manifest)
+        assert read_items(path) == [item]
+
+
+class TestRebasePaths:
+    def test_items_under_the_renamed_folder_follow_it(self):
+        items = [
+            ManifestItem(id="S1", file="Shared Albums/Beach Week/a.JPG", live_video="Shared Albums/Beach Week/a.MOV"),
+            ManifestItem(id="S2", file="Shared Albums/Beach Week 2/b.JPG"),
+            ManifestItem(id="S3", file="Sam/2025/c.HEIC", in_library=True),
+            ManifestItem(id="S4", file=None),
+        ]
+        moved = rebase_paths(items, "Shared Albums/Beach Week", "Shared Albums/Beach Week 2025")
+        assert [i.file for i in moved] == [
+            "Shared Albums/Beach Week 2025/a.JPG",
+            "Shared Albums/Beach Week 2/b.JPG",
+            "Sam/2025/c.HEIC",
+            None,
+        ]
+        assert moved[0].live_video == "Shared Albums/Beach Week 2025/a.MOV"

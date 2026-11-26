@@ -174,6 +174,22 @@ def clean_folder_name(name: str | None) -> str:
     return cleaned or FALLBACK_FOLDER_NAME
 
 
+def clean_file_name(name: str | None, fallback: str) -> str:
+    """Make a file name from Apple safe to write.
+
+    Only the last path component is kept, characters a filesystem cannot hold
+    become ``_``, and the result is NFC normalized. Nothing is shortened except
+    for stray spaces, so extensions survive.
+
+    Args:
+        name: The name Apple gave, or None
+        fallback: Used when nothing usable is left
+    """
+    cleaned = _UNSAFE.sub("_", unicodedata.normalize("NFC", (name or "").replace("\\", "/").rsplit("/", 1)[-1]))
+    cleaned = cleaned.strip(" .")
+    return cleaned or fallback
+
+
 def assign_folder(state: SharedAlbumsState, album) -> str:
     """Choose the album's folder name under ``Shared Albums/``.
 

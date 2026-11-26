@@ -12,6 +12,7 @@ from src.shared_albums.state import (
     AlbumState,
     SharedAlbumsState,
     assign_folder,
+    clean_file_name,
     clean_folder_name,
     recover_albums,
     rename_on_disk,
@@ -378,3 +379,21 @@ class TestRecoverFromManifests:
     def test_nothing_to_recover_without_a_folder(self, tmp_path):
         assert recover_albums(None) == {}
         assert recover_albums(str(tmp_path / "missing")) == {}
+
+
+class TestCleanFileName:
+    @pytest.mark.parametrize(
+        ("raw", "clean"),
+        [
+            ("IMG_8812.JPG", "IMG_8812.JPG"),
+            ("../../etc/pass:wd?.JPG", "pass_wd_.JPG"),
+            ("..\\x\\y.PNG", "y.PNG"),
+            ("Cafe\u0301.heic", "Caf\u00e9.heic"),
+            (" .hidden.jpg ", "hidden.jpg"),
+            ("..", "fallback.JPG"),
+            ("", "fallback.JPG"),
+            (None, "fallback.JPG"),
+        ],
+    )
+    def test_names_are_made_safe(self, raw, clean):
+        assert clean_file_name(raw, "fallback.JPG") == clean
