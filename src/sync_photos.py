@@ -17,7 +17,7 @@ from src.download_report import log_download_summary, reset_download_report
 from src.hardlink_registry import create_hardlink_registry
 from src.photo_cleanup_utils import remove_obsolete_files
 from src.photo_path_utils import version_record_id
-from src.shared_albums import photo_index
+from src.shared_albums import SHARED_ALBUMS_FOLDER, photo_index
 
 # Configure icloudpy logging immediately after import
 configure_icloudpy_logging()
@@ -516,6 +516,10 @@ def _sync_photos(config, photos, recorder):
     total_successful += sub_successful
     total_failed += sub_failed
 
+    # Shared Albums are not part of any library's listing, so ``files`` never holds
+    # them; cleanup must never enter that folder, whichever layout reaches it.
+    shared_albums_dir = {os.path.join(destination_path, SHARED_ALBUMS_FOLDER)}
+
     # Clean up obsolete files if enabled. When per-library destinations are
     # configured we walk each library's subdir independently, otherwise the
     # legacy single-destination walk preserves backward compatibility.
@@ -559,6 +563,7 @@ def _sync_photos(config, photos, recorder):
                     exclude_filenames=exclude,
                     limit_percent=limit,
                     recycle_bin=bin_ and bin_.within(_bin_subfolder(lib_dest, destination_path, library)),
+                    exclude_dirs=shared_albums_dir,
                 )
         elif failed_libraries:
             # One shared destination: ``files`` cannot say which library a
@@ -583,6 +588,7 @@ def _sync_photos(config, photos, recorder):
                 exclude_filenames=exclude,
                 limit_percent=limit,
                 recycle_bin=bin_,
+                exclude_dirs=shared_albums_dir,
             )
 
     if recorder is not None:

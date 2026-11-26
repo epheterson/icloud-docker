@@ -6,6 +6,7 @@ that are no longer on the server.
 
 ___author___ = "Mandar Patil <mandarons@pm.me>"
 
+import os
 from pathlib import Path
 
 from src import DEFAULT_OBSOLETE_DELETE_LIMIT_PERCENT, get_logger
@@ -19,6 +20,7 @@ def remove_obsolete_files(
     exclude_filenames: set[str] | None = None,
     limit_percent: int = DEFAULT_OBSOLETE_DELETE_LIMIT_PERCENT,
     recycle_bin=None,
+    exclude_dirs: set[str] | None = None,
 ) -> set[str]:
     """Remove local obsolete files that are no longer on server.
 
@@ -30,6 +32,10 @@ def remove_obsolete_files(
             protect the mount-marker sentinel file from cleanup.
         recycle_bin: ``RecycleBin`` to move removed files to instead of
             deleting them. The delete limit applies the same either way.
+        exclude_dirs: Directories that are never entered: nothing under them
+            is removed, and their files do not count towards the delete limit.
+            Used for ``Shared Albums``, which cleanup must not touch
+            however the libraries are laid out.
 
     Returns:
         Set of paths that were removed
@@ -46,12 +52,15 @@ def remove_obsolete_files(
     # of a path in ``tracked_files`` -- so any bug that leaves paths
     # untracked reads as "the server no longer has these" and is acted on
     # at full speed. Counting first makes that recoverable.
+    skipped = tuple(os.path.join(os.path.abspath(d), "") for d in exclude_dirs or ())
     candidates = []
     present = 0
     for path in Path(destination_path).rglob("*"):
         if not path.is_file():
             continue
         local_file = str(path.absolute())
+        if skipped and local_file.startswith(skipped):
+            continue
         if recycle_bin and recycle_bin.contains(local_file):
             continue  # what is in the bin is not part of the library
         present += 1

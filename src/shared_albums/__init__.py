@@ -4,6 +4,10 @@ import os
 import tempfile
 from dataclasses import dataclass
 
+# The folder under the photos destination that holds the albums and their manifests.
+# Obsolete-file cleanup never enters it, whatever the library layout.
+SHARED_ALBUMS_FOLDER = "Shared Albums"
+
 
 @dataclass(frozen=True)
 class SharedAlbumsConfig:
