@@ -1,0 +1,344 @@
+"""Tests for planning one copy of each shared album photo."""
+
+import os
+from datetime import timedelta
+
+import pytest
+
+from src.shared_albums import plan as plan_module
+from src.shared_albums.manifest import ManifestItem
+from src.shared_albums.photo_index import PhotoIndex
+from src.shared_albums.plan import known_from_items, photo_keys, plan, register
+from src.shared_albums.state import AlbumState, SharedAlbumsState
+from tests.shared_albums_fakes import TAKEN, FakeAsset
+
+
+def _state(**folders):
+    state = SharedAlbumsState(path="unused")
+    for guid, folder in folders.items():
+        state.albums[guid] = AlbumState(
+            guid=guid, name=folder, folder=folder, ctag="t1", owner=None, created=None, added="2026-12-01",
+        )
+    return state
+
+
+def _index(*entries):
+    index = PhotoIndex("unused")
+    for entry in entries:
+        index.add(
+            **{
+                "library": "PrimarySync",
+                "path": "Sam/2025/07/04/IMG_8812.HEIC",
+                "taken": TAKEN,
+                "stem": "IMG_8812",
+                "kind": "photo",
+                "fingerprint": "fp-beach-1",
+                "pixels": 12_000_000,
+                **entry,
+            },
+        )
+    return index
+
+
+def _run(relisted, state=None, index=None, existing=None, root=None, names=None):
+    return plan(relisted, state or _state(A1="Beach Week", A2="Hike"), index, existing or {}, root=root, names=names)
+
+
+class TestAcrossAlbums:
+    def test_same_fingerprint_in_two_albums_downloads_once(self):
+        result = _run({"A1": [FakeAsset("S1")], "A2": [FakeAsset("S9", size=900)]})
+        assert [d.rel_path for d in result.downloads] == ["Shared Albums/Beach Week/IMG_8812.JPG"]
+        assert result.items["A2"][0].file == "Shared Albums/Beach Week/IMG_8812.JPG"
+        assert result.items["A2"][0].in_library is False
+
+    def test_same_second_and_size_is_one_photo(self):
+        first = FakeAsset("S1", fingerprint=None)
+        again = FakeAsset("S2", fingerprint=None, filename="IMG_8812 copy.JPG")
+        result = _run({"A1": [first], "A2": [again]})
+        assert len(result.downloads) == 1
+        assert result.items["A2"][0].file == result.items["A1"][0].file
+
+    def test_same_second_different_size_and_name_are_two(self):
+        first = FakeAsset("S1", fingerprint=None)
+        other = FakeAsset("S2", fingerprint=None, filename="IMG_9000.JPG", size=2000)
+        result = _run({"A1": [first], "A2": [other]})
+        assert len(result.downloads) == 2
+        assert result.items["A2"][0].match is None
+
+    def test_same_second_same_name_different_size_flagged(self):
+        first = FakeAsset("S1", fingerprint=None)
+        edited = FakeAsset("S2", fingerprint=None, size=2000)
+        result = _run({"A1": [first], "A2": [edited]})
+        assert [d.rel_path for d in result.downloads] == [
+            "Shared Albums/Beach Week/IMG_8812.JPG",
+            "Shared Albums/Hike/IMG_8812.JPG",
+        ]
+        assert result.items["A2"][0].match == "possible duplicate"
+        assert result.items["A1"][0].match is None
+
+    def test_a_photo_an_earlier_cycle_downloaded_is_not_fetched_again(self):
+        existing = {}
+        register(
+            existing, "fp-beach-1", int(TAKEN.timestamp()), 1000, "IMG_8812", "Shared Albums/Beach Week/IMG_8812.JPG",
+        )
+        result = _run({"A2": [FakeAsset("S1")]}, existing=existing)
+        assert result.downloads == []
+        assert result.items["A2"][0].file == "Shared Albums/Beach Week/IMG_8812.JPG"
+
+    def test_existing_dict_is_not_changed(self):
+        existing = {}
+        _run({"A1": [FakeAsset("S1")]}, existing=existing)
+        assert existing == {}
+
+
+class TestAgainstTheLibrary:
+    def test_library_match_by_time_and_name_skips_download(self):
+        asset = FakeAsset("S1", fingerprint="different")
+        result = _run({"A1": [asset]}, index=_index({}))
+        item = result.items["A1"][0]
+        assert result.downloads == []
+        assert (item.file, item.in_library, item.match) == ("Sam/2025/07/04/IMG_8812.HEIC", True, "time and name")
+
+    def test_library_fingerprint_match_skips_download(self):
+        asset = FakeAsset("S1", filename="IMG_0001.JPG", created=TAKEN + timedelta(days=3))
+        result = _run({"A1": [asset]}, index=_index({}))
+        assert result.downloads == []
+        assert result.items["A1"][0].match == "fingerprint"
+
+    def test_fingerprint_tier_can_be_switched_off(self, monkeypatch):
+        monkeypatch.setattr(plan_module, "MATCH_BY_FINGERPRINT", False)
+        asset = FakeAsset("S1", filename="IMG_0001.JPG", created=TAKEN + timedelta(days=3))
+        result = _run({"A1": [asset]}, index=_index({}))
+        assert len(result.downloads) == 1
+        # Tier 2 still works with it off.
+        again = _run({"A1": [FakeAsset("S1", fingerprint="other")]}, index=_index({}))
+        assert again.items["A1"][0].match == "time and name"
+
+    def test_only_original_entries_match(self):
+        result = _run({"A1": [FakeAsset("S1")]}, index=_index({"variant": "full"}))
+        assert len(result.downloads) == 1
+        assert result.unsure == []
+
+    def test_best_library_copy_wins(self):
+        index = _index({"path": "Alex/small.HEIC", "pixels": 100}, {"path": "Sam/big.HEIC", "pixels": 9_000_000})
+        result = _run({"A1": [FakeAsset("S1")]}, index=index)
+        assert result.items["A1"][0].file == "Sam/big.HEIC"
+
+    def test_household_contributor_without_match_still_downloads(self):
+        asset = FakeAsset("S1", contributed_by="person-alex")
+        result = _run(
+            {"A1": [asset]},
+            index=_index({"taken": TAKEN + timedelta(days=9), "fingerprint": "no"}),
+            names={"person-alex": "Alex"},
+        )
+        assert len(result.downloads) == 1
+        assert result.items["A1"][0].added_by == "Alex"
+
+    def test_unknown_contributor_is_left_unnamed(self):
+        result = _run({"A1": [FakeAsset("S1")]})
+        assert result.items["A1"][0].added_by is None
+
+    def test_no_index_downloads_everything(self):
+        result = _run(
+            {"A1": [FakeAsset("S1"), FakeAsset("S2", fingerprint="b", size=5, filename="IMG_2.JPG")]}, index=None,
+        )
+        assert len(result.downloads) == 2
+        assert result.unsure == []
+
+    def test_a_library_file_that_is_gone_is_not_a_match(self, tmp_path):
+        (tmp_path / "Sam" / "2025" / "07" / "04").mkdir(parents=True)
+        path = tmp_path / "Sam/2025/07/04/IMG_8812.HEIC"
+        assert len(_run({"A1": [FakeAsset("S1")]}, index=_index({}), root=str(tmp_path)).downloads) == 1
+        path.write_bytes(b"")
+        assert len(_run({"A1": [FakeAsset("S1")]}, index=_index({}), root=str(tmp_path)).downloads) == 1, "empty file"
+        path.write_bytes(b"x")
+        assert _run({"A1": [FakeAsset("S1")]}, index=_index({}), root=str(tmp_path)).downloads == []
+
+    def test_kind_must_agree_for_a_time_and_name_match(self):
+        movie = FakeAsset("S1", fingerprint="x", item_type="movie", filename="IMG_8812.MOV")
+        result = _run({"A1": [movie]}, index=_index({}))
+        assert len(result.downloads) == 1
+
+
+class TestUnsure:
+    def test_same_second_other_name_is_queued_for_a_visual_check_and_downloaded(self):
+        asset = FakeAsset("S1", fingerprint="x", filename="IMG_5555.JPG")
+        result = _run({"A1": [asset]}, index=_index({}))
+        assert len(result.downloads) == 1
+        assert [(a.id, e.path) for a, e in result.unsure] == [("S1", "Sam/2025/07/04/IMG_8812.HEIC")]
+
+    def test_same_name_time_off_by_whole_hours_is_unsure(self):
+        asset = FakeAsset("S1", fingerprint="x", created=TAKEN + timedelta(hours=7))
+        result = _run({"A1": [asset]}, index=_index({}))
+        assert len(result.downloads) == 1
+        assert len(result.unsure) == 1
+
+    def test_same_name_far_in_time_is_not_unsure(self):
+        asset = FakeAsset("S1", fingerprint="x", created=TAKEN + timedelta(days=2))
+        assert _run({"A1": [asset]}, index=_index({})).unsure == []
+
+    def test_other_kind_at_the_same_second_is_not_unsure(self):
+        movie = FakeAsset("S1", fingerprint="x", item_type="movie", filename="CLIP.MOV")
+        assert _run({"A1": [movie]}, index=_index({})).unsure == []
+
+    def test_photo_without_a_capture_time_has_nothing_to_compare(self):
+        result = _run({"A1": [FakeAsset("S1", created=None, fingerprint="x")]}, index=_index({}))
+        assert result.unsure == []
+        assert result.items["A1"][0].taken is None
+
+
+class TestFiles:
+    def test_name_collision_gets_suffix(self):
+        a = FakeAsset("S1", fingerprint="a", created=TAKEN)
+        b = FakeAsset("S2", fingerprint="b", created=TAKEN + timedelta(days=1), size=7)
+        c = FakeAsset("S3", fingerprint="c", created=TAKEN + timedelta(days=2), size=8)
+        result = _run({"A1": [a, b, c]})
+        assert [os.path.basename(d.rel_path) for d in result.downloads] == [
+            "IMG_8812.JPG",
+            "IMG_8812 (2).JPG",
+            "IMG_8812 (3).JPG",
+        ]
+
+    def test_live_photo_downloads_still_and_video(self):
+        live = {"size": 500, "type": "com.apple.quicktime-movie"}
+        result = _run({"A1": [FakeAsset("S1", live_video=live)]})
+        assert [(d.rel_path, d.version, d.size) for d in result.downloads] == [
+            ("Shared Albums/Beach Week/IMG_8812.JPG", "original", 1000),
+            ("Shared Albums/Beach Week/IMG_8812.MOV", "live_video", 500),
+        ]
+        assert result.items["A1"][0].live_video == "Shared Albums/Beach Week/IMG_8812.MOV"
+
+    def test_live_video_with_an_mp4_type_and_a_suffixed_still(self):
+        live = {"size": 500, "type": "public.mpeg-4"}
+        a = FakeAsset("S1", fingerprint="a", live_video=live)
+        b = FakeAsset(
+            "S2", fingerprint="b", created=TAKEN + timedelta(days=1), size=7, live_video={"size": 5, "type": None},
+        )
+        result = _run({"A1": [a, b]})
+        assert [os.path.basename(d.rel_path) for d in result.downloads] == [
+            "IMG_8812.JPG",
+            "IMG_8812.MP4",
+            "IMG_8812 (2).JPG",
+            "IMG_8812 (2).MOV",
+        ]
+
+    def test_live_video_of_a_library_matched_photo_is_not_downloaded(self):
+        live = {"size": 500, "type": "com.apple.quicktime-movie"}
+        result = _run({"A1": [FakeAsset("S1", live_video=live)]}, index=_index({}))
+        assert result.downloads == []
+        assert result.items["A1"][0].live_video is None
+
+    def test_mtime_is_capture_time_else_date_added(self):
+        result = _run(
+            {"A1": [FakeAsset("S1"), FakeAsset("S2", fingerprint="b", created=None, size=3, filename="b.JPG")]},
+        )
+        assert result.downloads[0].mtime == TAKEN
+        assert result.downloads[1].mtime.year == 2025 and result.downloads[1].mtime.day == 5
+
+    def test_albums_keep_position_order(self):
+        late = FakeAsset("S1", position=5, fingerprint="a", filename="a.JPG", size=1)
+        early = FakeAsset(
+            "S2", position=1, fingerprint="b", filename="b.JPG", size=2, created=TAKEN + timedelta(days=1),
+        )
+        unplaced = FakeAsset(
+            "S3", position=None, fingerprint="c", filename="c.JPG", size=3, created=TAKEN + timedelta(days=2),
+        )
+        result = _run({"A1": [unplaced, late, early]})
+        assert [i.id for i in result.items["A1"]] == ["S2", "S1", "S3"]
+
+    def test_nameless_and_unsafe_file_names(self):
+        nameless = FakeAsset("S1", filename=None, fingerprint="a")
+        unsafe = FakeAsset(
+            "S2", filename="../../etc/pass:wd?.JPG", fingerprint="b", size=3, created=TAKEN + timedelta(days=1),
+        )
+        movie = FakeAsset(
+            "S3", filename=None, fingerprint="c", size=4, item_type="movie", created=TAKEN + timedelta(days=2),
+        )
+        names = [os.path.basename(d.rel_path) for d in _run({"A1": [nameless, unsafe, movie]}).downloads]
+        assert names[0].startswith("Untitled-") and names[0].endswith(".JPG")
+        assert names[1] == "pass_wd_.JPG"
+        assert names[2].startswith("Untitled-") and names[2].endswith(".MOV")
+        assert all("/" not in n for n in names)
+
+    def test_manifest_item_facts(self):
+        item = _run({"A1": [FakeAsset("S1")]}).items["A1"][0]
+        assert item == ManifestItem(
+            id="S1",
+            file="Shared Albums/Beach Week/IMG_8812.JPG",
+            added="2025-07-05T18:02:11Z",
+            taken="2025-07-04T13:22:10Z",
+            kind="photo",
+            fingerprint="fp-beach-1",
+            size=1000,
+        )
+
+    def test_naive_capture_times_are_read_as_utc(self):
+        item = _run({"A1": [FakeAsset("S1", created=TAKEN.replace(tzinfo=None), added_date=None)]}).items["A1"][0]
+        assert item.taken == "2025-07-04T13:22:10Z"
+        assert item.added is None
+
+
+class TestExistingFiles:
+    def test_untracked_file_of_the_right_size_is_adopted(self, tmp_path):
+        folder = tmp_path / "Shared Albums" / "Beach Week"
+        folder.mkdir(parents=True)
+        (folder / "IMG_8812.JPG").write_bytes(b"x" * 1000)
+        result = _run({"A1": [FakeAsset("S1")]}, root=str(tmp_path))
+        assert result.downloads == []
+        assert result.items["A1"][0].file == "Shared Albums/Beach Week/IMG_8812.JPG"
+
+    def test_untracked_file_of_another_size_is_left_and_the_new_one_is_suffixed(self, tmp_path):
+        folder = tmp_path / "Shared Albums" / "Beach Week"
+        folder.mkdir(parents=True)
+        (folder / "IMG_8812.JPG").write_bytes(b"other")
+        result = _run({"A1": [FakeAsset("S1")]}, root=str(tmp_path))
+        assert [os.path.basename(d.rel_path) for d in result.downloads] == ["IMG_8812 (2).JPG"]
+
+    def test_a_tracked_file_of_another_photo_is_never_adopted(self, tmp_path):
+        folder = tmp_path / "Shared Albums" / "Beach Week"
+        folder.mkdir(parents=True)
+        (folder / "IMG_8812.JPG").write_bytes(b"x" * 1000)
+        existing = {}
+        register(existing, "someone-else", 1, 1000, "IMG_8812", "Shared Albums/Beach Week/IMG_8812.JPG")
+        result = _run({"A1": [FakeAsset("S1", fingerprint="mine")]}, existing=existing, root=str(tmp_path))
+        assert [os.path.basename(d.rel_path) for d in result.downloads] == ["IMG_8812 (2).JPG"]
+
+    def test_a_folder_in_the_way_is_not_adopted(self, tmp_path):
+        (tmp_path / "Shared Albums" / "Beach Week" / "IMG_8812.JPG").mkdir(parents=True)
+        result = _run({"A1": [FakeAsset("S1")]}, root=str(tmp_path))
+        assert [os.path.basename(d.rel_path) for d in result.downloads] == ["IMG_8812 (2).JPG"]
+
+
+class TestKnownFromItems:
+    def test_keys_come_from_manifest_items(self):
+        items = [
+            ManifestItem(
+                id="S1",
+                file="Shared Albums/Beach Week/IMG_8812.JPG",
+                taken="2025-07-04T13:22:10Z",
+                fingerprint="fp-beach-1",
+                size=1000,
+            ),
+            ManifestItem(id="S2", file="Sam/IMG_1.HEIC", in_library=True, fingerprint="lib"),
+            ManifestItem(id="S3", file=None, fingerprint="gone"),
+            ManifestItem(id="S4", file="Elsewhere/IMG_2.JPG", fingerprint="not-ours"),
+            ManifestItem(id="S5", file="Shared Albums/Hike/IMG_3.JPG", taken="not a date", size=5),
+        ]
+        known = known_from_items(items)
+        second = int(TAKEN.timestamp())
+        assert known["fp:fp-beach-1"] == "Shared Albums/Beach Week/IMG_8812.JPG"
+        assert known[f"ts:{second}:1000"] == "Shared Albums/Beach Week/IMG_8812.JPG"
+        assert known[f"nm:{second}:img_8812"] == "Shared Albums/Beach Week/IMG_8812.JPG"
+        assert not any("lib" in k or "gone" in k or "not-ours" in k for k in known)
+        assert len(known) == 3, "an item with no usable second or fingerprint adds nothing"
+
+    def test_photo_keys(self):
+        assert photo_keys("fp", 5, 9) == ["fp:fp", "ts:5:9"]
+        assert photo_keys(None, None, 9) == []
+        assert photo_keys(None, 5, None) == []
+
+
+@pytest.mark.parametrize("name", ["Beach Week", "Hike"])
+def test_plan_uses_each_albums_folder(name):
+    state = _state(A1=name)
+    assert _run({"A1": [FakeAsset("S1")]}, state=state).downloads[0].rel_path == f"Shared Albums/{name}/IMG_8812.JPG"

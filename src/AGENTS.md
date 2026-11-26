@@ -27,7 +27,7 @@ This directory contains the application source code for iCloud Docker.
 | `web_signals.py` | Cross-thread signalling |
 | `notify.py` | Multi-provider notifications |
 | `usage.py` | Anonymized usage tracking |
-| `shared_albums/` | Shared Albums backup: `photo_index.py` (library photo index), `state.py` (albums, folders, cursor), `manifest.py` (per-album manifests), `listing.py` (list only changed albums) |
+| `shared_albums/` | Shared Albums backup: `photo_index.py` (library photo index), `state.py` (albums, folders, cursor), `manifest.py` (per-album manifests), `listing.py` (list only changed albums), `plan.py` (one copy per photo), `download.py` |
 | `templates/` | Flask HTML templates |
 
 ## Key Conventions

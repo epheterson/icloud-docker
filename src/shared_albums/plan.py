@@ -1,0 +1,353 @@
+"""Deciding which files to download, so each photo exists once.
+
+Albums are planned in the order Apple lists them. For every photo the plan
+takes the first of these that applies:
+
+1. Its file is already known: another album (this cycle or an earlier one)
+   holds the same photo, recognised by fingerprint, or by capture second and
+   size. The manifest points at that file.
+2. A household library holds it, matched against the photo index (see
+   ``MATCH_BY_FINGERPRINT``): the manifest points at the library file.
+3. Otherwise it is downloaded into ``Shared Albums/<Album>/``.
+
+Who added a photo never decides anything. A photo the plan cannot place is
+always downloaded, because something that is not downloaded must be somewhere
+else here. Nothing in this module touches the disk beyond checking that a
+library file it would rely on is really there.
+
+Albums and assets are icloudpy's ``SharedAlbum`` and ``SharedAsset``, used by
+their attributes only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import unicodedata
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+from src.shared_albums import SHARED_ALBUMS_FOLDER
+from src.shared_albums.manifest import (
+    MATCH_FINGERPRINT,
+    MATCH_POSSIBLE_DUPLICATE,
+    MATCH_TIME_AND_NAME,
+    ManifestItem,
+)
+from src.shared_albums.state import clean_file_name
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from src.shared_albums.photo_index import Entry, PhotoIndex
+    from src.shared_albums.state import SharedAlbumsState
+
+# Tier 1 of the library match: the same fingerprint. Whether a photo saved from
+# a shared album keeps the album's fingerprint is still to be measured on the
+# real account; set this to False to drop the tier. Tier 2 (capture second, name
+# and kind) and the dedupe between albums do not depend on it.
+MATCH_BY_FINGERPRINT = True
+
+# A time zone can shift a capture time by whole hours; look this far either way.
+_MAX_HOUR_SHIFT = 14
+_ISO = "%Y-%m-%dT%H:%M:%SZ"
+_VIDEO_EXTENSIONS = {"com.apple.quicktime-movie": ".MOV", "public.mpeg-4": ".MP4"}
+
+
+@dataclass(frozen=True)
+class Download:
+    """One file to fetch.
+
+    Attributes:
+        asset: The icloudpy asset
+        rel_path: Where it goes, relative to the photos destination
+        version: ``original`` (the photo, or a movie) or ``live_video`` (a Live Photo's video)
+        mtime: Capture time, else the date it was added, for the file's modification time
+        size: Declared size in bytes, or None
+    """
+
+    asset: Any
+    rel_path: str
+    version: str = "original"
+    mtime: datetime | None = None
+    size: int | None = None
+
+
+@dataclass
+class Plan:
+    """What to download and what each album's manifest should say.
+
+    Attributes:
+        downloads: Files to fetch
+        items: Each planned album's manifest items, in album order
+        unsure: Photos that might match a library photo (same second, another
+            name; or same name, time off by whole hours). They are downloaded
+            now; a later visual check may find them to be library copies.
+    """
+
+    downloads: list[Download] = field(default_factory=list)
+    items: dict[str, list[ManifestItem]] = field(default_factory=dict)
+    unsure: list[tuple[Any, Entry]] = field(default_factory=list)
+
+
+def _iso(moment: datetime | None) -> str | None:
+    """UTC ``YYYY-MM-DDTHH:MM:SSZ`` for a datetime, None for None (naive times are UTC)."""
+    if moment is None:
+        return None
+    return (moment if moment.tzinfo else moment.replace(tzinfo=UTC)).astimezone(UTC).strftime(_ISO)
+
+
+def _second(moment: datetime | None) -> int | None:
+    """Whole seconds since the epoch, or None when there is no capture time."""
+    if moment is None:
+        return None
+    return int((moment if moment.tzinfo else moment.replace(tzinfo=UTC)).timestamp())
+
+
+def _second_of_iso(text: str | None) -> int | None:
+    """Inverse of ``_iso`` for the ``taken`` of a manifest item."""
+    try:
+        return int(datetime.strptime(text, _ISO).replace(tzinfo=UTC).timestamp())  # noqa: DTZ007
+    except TypeError, ValueError:
+        return None
+
+
+def _same_name(left: str, right: str) -> bool:
+    """File name stems compare as NFC text, ignoring case."""
+    return unicodedata.normalize("NFC", left).casefold() == unicodedata.normalize("NFC", right).casefold()
+
+
+def photo_keys(fingerprint: str | None, second: int | None, size: int | None) -> list[str]:
+    """The keys that say two files are the same photo: its fingerprint, or capture second and size."""
+    keys = []
+    if fingerprint:
+        keys.append(f"fp:{fingerprint}")
+    if second is not None and size is not None:
+        keys.append(f"ts:{second}:{size}")
+    return keys
+
+
+def _name_key(second: int | None, stem: str) -> str | None:
+    """Key for "same second and name", used to flag a possible duplicate of a different size."""
+    return None if second is None else f"nm:{second}:{stem.casefold()}"
+
+
+def register(
+    known: dict[str, str], fingerprint: str | None, second: int | None, size: int | None, stem: str, path: str,
+) -> None:
+    """Record that ``path`` holds this photo, so another album's copy can point at it."""
+    for key in [*photo_keys(fingerprint, second, size), _name_key(second, stem)]:
+        if key:
+            known.setdefault(key, path)
+
+
+def known_from_items(items: Iterable[ManifestItem]) -> dict[str, str]:
+    """The files the album folders already hold, from manifest items.
+
+    Only items whose file sits in the Shared Albums folder count; a library
+    file is looked up in the photo index instead.
+    """
+    known: dict[str, str] = {}
+    prefix = f"{SHARED_ALBUMS_FOLDER}/"
+    for item in items:
+        if item.file and item.file.startswith(prefix) and not item.in_library:
+            stem = os.path.splitext(os.path.basename(item.file))[0]
+            register(known, item.fingerprint, _second_of_iso(item.taken), item.size, stem, item.file)
+    return known
+
+
+class _Planner:
+    """Holds what one planning run has decided so far."""
+
+    def __init__(self, index: PhotoIndex | None, existing: dict[str, str], root: str | None):
+        self.index = index
+        self.root = root
+        self.known = dict(existing)
+        # Paths already spoken for: files of earlier cycles, and ones planned now.
+        self.tracked = {path.casefold() for path in self.known.values()}
+        self.plan = Plan()
+
+    # -- library matching
+
+    def _usable(self, entries: list[Entry]) -> list[Entry]:
+        """Entries whose file really is there and not empty (always true without a root)."""
+        if self.root is None:
+            return entries
+        found = []
+        for entry in entries:
+            try:
+                if os.path.getsize(os.path.join(self.root, entry.path)) > 0:
+                    found.append(entry)
+            except OSError:
+                continue
+        return found
+
+    @staticmethod
+    def _best(entries: list[Entry]) -> Entry:
+        """The library copy with the most pixels (then the first path, for a stable choice)."""
+        return min(entries, key=lambda e: (-e.pixels, e.path))
+
+    def _library_match(
+        self, fingerprint: str | None, second: int | None, stem: str, kind: str,
+    ) -> tuple[Entry, str] | None:
+        """Tier 1 (fingerprint), then tier 2 (capture second, name and kind), against original files only."""
+        if self.index is None:
+            return None
+        if MATCH_BY_FINGERPRINT and fingerprint:
+            found = self._usable(self.index.by_fingerprint(fingerprint, variant="original"))
+            if found:
+                return self._best(found), MATCH_FINGERPRINT
+        if second is not None:
+            found = [
+                e
+                for e in self._usable(self.index.by_second(second, variant="original"))
+                if e.kind == kind and _same_name(e.stem, stem)
+            ]
+            if found:
+                return self._best(found), MATCH_TIME_AND_NAME
+        return None
+
+    def _unsure(self, second: int | None, stem: str, kind: str) -> Entry | None:
+        """A library photo that might be this one: same second, another name; or same name, off by whole hours."""
+        if self.index is None or second is None:
+            return None
+        same_second = [e for e in self._usable(self.index.by_second(second, variant="original")) if e.kind == kind]
+        different_name = [e for e in same_second if not _same_name(e.stem, stem)]
+        if different_name:
+            return self._best(different_name)
+        for hours in range(1, _MAX_HOUR_SHIFT + 1):
+            for shifted in (second - hours * 3600, second + hours * 3600):
+                found = [
+                    e
+                    for e in self._usable(self.index.by_second(shifted, variant="original"))
+                    if e.kind == kind and _same_name(e.stem, stem)
+                ]
+                if found:
+                    return self._best(found)
+        return None
+
+    # -- paths
+
+    def _claim(self, folder: str, filename: str, size: int | None) -> tuple[str, bool]:
+        """A free path for a file, with `` (2)``, `` (3)`` added on a clash.
+
+        Returns:
+            The path relative to the photos destination, and whether a file of
+            exactly the declared size already sits there that nothing else
+            owns (a copy a lost manifest forgot), which is adopted, not fetched again.
+        """
+        stem, extension = os.path.splitext(filename)
+        number = 1
+        while True:
+            name = filename if number == 1 else f"{stem} ({number}){extension}"
+            rel = f"{folder}/{name}"
+            number += 1
+            if rel.casefold() in self.tracked:
+                continue
+            absolute = os.path.join(self.root, rel) if self.root else None
+            if absolute and os.path.lexists(absolute):
+                if size is not None and os.path.isfile(absolute) and os.path.getsize(absolute) == size:
+                    self.tracked.add(rel.casefold())
+                    return rel, True
+                continue
+            self.tracked.add(rel.casefold())
+            return rel, False
+
+    @staticmethod
+    def _live_extension(live: dict[str, Any]) -> str:
+        """The extension of a Live Photo's video, from its type; ``.MOV`` when unsure."""
+        return _VIDEO_EXTENSIONS.get(live.get("type"), ".MOV")
+
+    # -- one asset
+
+    def asset(self, album_folder: str, asset: Any) -> ManifestItem:
+        """Decide one asset: point at a known file, point at a library file, or queue a download."""
+        fingerprint = asset.fingerprint
+        second = _second(asset.created)
+        size = asset.size
+        kind = "video" if asset.item_type == "movie" else "photo"
+        default_extension = ".MOV" if kind == "video" else ".JPG"
+        digest = hashlib.sha1(str(asset.id).encode(), usedforsecurity=False).hexdigest()[:8]
+        filename = clean_file_name(asset.filename, f"Untitled-{digest}{default_extension}")
+        stem = os.path.splitext(filename)[0]
+        facts = {
+            "id": asset.id,
+            "added": _iso(asset.added_date),
+            "taken": _iso(asset.created),
+            "kind": kind,
+            "fingerprint": fingerprint,
+            "size": size,
+        }
+
+        for key in photo_keys(fingerprint, second, size):
+            if key in self.known:
+                return ManifestItem(file=self.known[key], **facts)
+
+        library = self._library_match(fingerprint, second, stem, kind)
+        if library is not None:
+            entry, how = library
+            return ManifestItem(file=entry.path, in_library=True, match=how, **facts)
+
+        duplicate = _name_key(second, stem) in self.known
+        unsure = self._unsure(second, stem, kind)
+        if unsure is not None:
+            self.plan.unsure.append((asset, unsure))
+
+        folder = f"{SHARED_ALBUMS_FOLDER}/{album_folder}"
+        rel, adopted = self._claim(folder, filename, size)
+        if not adopted:
+            self.plan.downloads.append(Download(asset, rel, "original", asset.created or asset.added_date, size))
+        live_rel = None
+        live = asset.live_video
+        if live:
+            video_name = f"{os.path.splitext(os.path.basename(rel))[0]}{self._live_extension(live)}"
+            live_rel, video_adopted = self._claim(folder, video_name, live.get("size"))
+            if not video_adopted:
+                self.plan.downloads.append(
+                    Download(asset, live_rel, "live_video", asset.created or asset.added_date, live.get("size")),
+                )
+        register(self.known, fingerprint, second, size, stem, rel)
+        return ManifestItem(
+            file=rel,
+            live_video=live_rel,
+            match=MATCH_POSSIBLE_DUPLICATE if duplicate else None,
+            **facts,
+        )
+
+
+def plan(
+    relisted: dict[str, list[Any]],
+    state: SharedAlbumsState,
+    index: PhotoIndex | None,
+    existing: dict[str, str],
+    root: str | None = None,
+    names: dict[str, str] | None = None,
+) -> Plan:
+    """Plan the files and the manifest items of the albums that were listed this cycle.
+
+    Args:
+        relisted: Assets by album guid, in the order Apple lists the albums; the
+            first album that holds a photo gets the file and the others point at it
+        state: Known albums; each album's ``folder`` must already be assigned
+        index: The household's library photos, or None when there is no usable
+            index (nothing then matches, so everything downloads)
+        existing: Files the album folders already hold, from ``known_from_items``
+        root: The photos destination, to check that library files are really there
+            and to adopt files a lost manifest forgot. Without it nothing is checked.
+        names: First name of each person id, to say who added a photo
+
+    Returns:
+        The plan. Albums are not marked removed or written here.
+    """
+    planner = _Planner(index, existing, root)
+    for guid, assets in relisted.items():
+        folder = state.albums[guid].folder
+        ordered = sorted(assets, key=lambda a: (a.position is None, a.position or 0))
+        items = []
+        for asset in ordered:
+            item = planner.asset(folder, asset)
+            who = (names or {}).get(asset.contributed_by)
+            items.append(replace(item, added_by=who) if who else item)
+        planner.plan.items[guid] = items
+    return planner.plan
