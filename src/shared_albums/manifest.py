@@ -164,28 +164,6 @@ def rebase_path(path: str | None, old_prefix: str, new_prefix: str) -> str | Non
     return path
 
 
-def rebase_paths(items: list[ManifestItem], old_prefix: str, new_prefix: str) -> list[ManifestItem]:
-    """Point items at a renamed folder.
-
-    Args:
-        items: Items of any album (another album's item can point into this folder)
-        old_prefix: The folder's old path, relative to the photos destination
-        new_prefix: Its new path
-
-    Returns:
-        The items with ``file`` and ``live_video`` rewritten where they were under ``old_prefix``
-    """
-
-    return [
-        replace(
-            item,
-            file=rebase_path(item.file, old_prefix, new_prefix),
-            live_video=rebase_path(item.live_video, old_prefix, new_prefix),
-        )
-        for item in items
-    ]
-
-
 def repoint_manifest(path: str, old_prefix: str, new_prefix: str) -> bool:
     """Rewrite a manifest on disk after a folder was renamed.
 

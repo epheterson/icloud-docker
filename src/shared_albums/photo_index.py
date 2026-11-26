@@ -5,10 +5,9 @@ kind, fingerprint, size and the path it computed), so building it costs no
 file reads. It is written only when ``photos.shared_albums`` is on; when it is
 off there is no recorder and the photo pass does nothing extra.
 
-The file is keyed by capture second. Paths are stored relative to the photos
-destination so a moved mount does not break them. Only the ``original`` and
-``full`` (the edit) files are indexed: a thumbnail or medium copy is not "the
-library copy" of anything.
+Paths are stored relative to the photos destination so a moved mount does not
+break them. Only the ``original`` files (and a Live Photo's video) are indexed:
+an edit, a thumbnail or a medium copy is not "the library copy" of anything.
 """
 
 from __future__ import annotations
@@ -26,16 +25,15 @@ from src.shared_albums import atomic_write, state_file_path
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from datetime import datetime
 
 LOGGER = get_logger()
 
 INDEX_FILENAME = "photo-index.json"
-FORMAT_VERSION = 3
-# The file sizes worth indexing, and the one that is the photo itself. A Live Photo's
-# own video is indexed too, under the variant "live_video", so a reconcile can tell that
-# a library copy has a video of its own; photo lookups never return it.
-INDEXED_VARIANTS = ("original", "full", "live_video_original")
+FORMAT_VERSION = 4
+# The file sizes worth indexing. A Live Photo's own video is indexed too, under the
+# variant "live_video", so a reconcile can tell that a library copy has a video of its
+# own; photo lookups never return it.
+INDEXED_VARIANTS = ("original", "live_video_original")
 ORIGINAL = "original"
 LIVE_VIDEO = "live_video"
 # Anything this early is a missing date (iCloudPy falls back to the epoch), not a capture time.
@@ -54,7 +52,7 @@ class Entry:
         kind: ``photo`` or ``video``
         fingerprint: Apple's fingerprint of the original, when it has one
         pixels: Width times height of the original, 0 when unknown
-        variant: Which file this is: ``original``, ``full`` (the edit) or ``live_video`` (a Live Photo's video)
+        variant: Which file this is: ``original`` or ``live_video`` (a Live Photo's video)
         asset_id: The library asset's id (its master record name); a Live Photo's video carries its still's
     """
 
@@ -77,31 +75,14 @@ class PhotoIndex:
         self.path = path
         self._by_second: dict[int, list[Entry]] = {}
         self._by_fingerprint: dict[str, list[Entry]] = {}
-        self._seen: set[tuple[str, str]] = set()
         self._complete: set[str] = set()
 
-    def add(  # noqa: PLR0913 - one field per matching rule
-        self,
-        library: str,
-        path: str,
-        taken: datetime,
-        stem: str,
-        kind: str,
-        fingerprint: str | None,
-        pixels: int,
-        variant: str = ORIGINAL,
-        asset_id: str = "",
-    ) -> None:
+    def add(self, entry: Entry) -> None:
         """Record one library file. Adding the same library and path again is a no-op."""
-        key = (library, path)
-        if key in self._seen:
+        found = self._by_second.setdefault(entry.taken, [])
+        if any(e.library == entry.library and e.path == entry.path for e in found):
             return
-        self._seen.add(key)
-        self._insert(Entry(library, path, int(taken.timestamp()), stem, kind, fingerprint, pixels, variant, asset_id))
-
-    def _insert(self, entry: Entry) -> None:
-        """Put an entry into both lookups."""
-        self._by_second.setdefault(entry.taken, []).append(entry)
+        found.append(entry)
         if entry.fingerprint:
             self._by_fingerprint.setdefault(entry.fingerprint, []).append(entry)
 
@@ -115,10 +96,6 @@ class PhotoIndex:
         found = self._by_second.get(second, [])
         return [e for e in found if variant is None or e.variant == variant]
 
-    def entries(self) -> list[Entry]:
-        """Every entry, in capture order."""
-        return [entry for second in sorted(self._by_second) for entry in self._by_second[second]]
-
     def mark_complete(self, libraries: set[str]) -> None:
         """Say which libraries the pass that built this index finished."""
         self._complete = set(libraries)
@@ -129,7 +106,7 @@ class PhotoIndex:
 
     def save(self) -> None:
         """Write the index atomically."""
-        entries = {str(second): [asdict(e) for e in found] for second, found in sorted(self._by_second.items())}
+        entries = [asdict(e) for _, found in sorted(self._by_second.items()) for e in found]
         data = {"version": FORMAT_VERSION, "complete": sorted(self._complete), "entries": entries}
         atomic_write(self.path, json.dumps(data, separators=(",", ":")).encode("utf-8"))
 
@@ -143,11 +120,8 @@ class PhotoIndex:
                 return None
             index = cls(path)
             index._complete = {str(name) for name in data["complete"]}
-            for found in data["entries"].values():
-                for raw in found:
-                    entry = Entry(**raw)
-                    index._seen.add((entry.library, entry.path))
-                    index._insert(entry)
+            for raw in data["entries"]:
+                index.add(Entry(**raw))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
         return index
@@ -170,9 +144,8 @@ def _pixels(photo) -> int:
 class Recorder:
     """Fills a photo index during one photo pass.
 
-    One recorder belongs to one pass. It remembers which libraries had a
-    download fail, and whether the pass was narrowed by filters, because
-    either means the index cannot vouch for a library's completeness.
+    One recorder belongs to one pass. It remembers whether any download failed,
+    because then the index cannot vouch for the completeness of any library.
     """
 
     def __init__(self, index: PhotoIndex, root: str | None = None):
@@ -185,26 +158,21 @@ class Recorder:
         self.index = index
         self.root = root
         self.library: str | None = None
-        # Set when filters (albums, extensions, sizes without the original)
-        # mean the pass did not see every photo of a library.
-        self.narrowed = False
-        self._failed: set[str] = set()
+        self.failed = False
         self._lock = threading.Lock()
 
     def set_library(self, library: str) -> None:
         """Name the library the photos collected next belong to."""
         self.library = library
 
-    def note_failure(self, library: str | None) -> None:
-        """A download in ``library`` failed, so that library is not complete."""
-        if library is not None:
-            with self._lock:
-                self._failed.add(library)
+    def note_failure(self) -> None:
+        """A download in this pass failed, so no library is complete."""
+        self.failed = True
 
     def record(self, photo, file_size: str, path: str, library: str | None = None) -> None:
         """Record a library file that is on disk and verified.
 
-        Only the original, the edit and a Live Photo's video are indexed. Nothing is recorded for a
+        Only the original and a Live Photo's video are indexed. Nothing is recorded for a
         photo without a capture time. Never raises: a record the index cannot
         read is simply not matched.
 
@@ -223,28 +191,34 @@ class Recorder:
                 return
             fields = photo._master_record["fields"]  # noqa: SLF001 - no public accessor for the fingerprint
             fingerprint = (fields.get("resOriginalFingerprint") or {}).get("value")
-            stem = os.path.splitext(photo.filename)[0]
-            kind = "video" if photo.item_type == "movie" else "photo"
-            variant = LIVE_VIDEO if file_size == "live_video_original" else file_size
-            if variant == LIVE_VIDEO:
-                kind = "video"
-            rel = os.path.relpath(path, self.root) if self.root else path
+            live = file_size == "live_video_original"
+            entry = Entry(
+                library=library,
+                path=os.path.relpath(path, self.root) if self.root else path,
+                taken=int(taken.timestamp()),
+                stem=os.path.splitext(photo.filename)[0],
+                kind="video" if live or photo.item_type == "movie" else "photo",
+                fingerprint=fingerprint,
+                pixels=_pixels(photo),
+                variant=LIVE_VIDEO if live else file_size,
+                asset_id=photo.id,
+            )
             with self._lock:
-                self.index.add(library, rel, taken, stem, kind, fingerprint, _pixels(photo), variant, photo.id)
+                self.index.add(entry)
         except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError):
             LOGGER.debug("Photo index: skipped a photo whose details could not be read.")
 
     def finish(self, libraries: list[str], not_finished: set[str]) -> None:
         """End a successful pass: mark the libraries it completed, and save.
 
-        A library counts as complete only if it did not fail or still index,
-        no download in it failed, and the pass was not narrowed by filters.
+        A library counts as complete only if it did not fail or still index, and
+        no download in the pass failed.
 
         Args:
             libraries: Libraries the pass synced
             not_finished: Those among them that failed or are still being indexed
         """
-        done = set() if self.narrowed else {n for n in libraries if n not in not_finished and n not in self._failed}
+        done = set() if self.failed else {n for n in libraries if n not in not_finished}
         self.index.mark_complete(done)
         try:
             self.index.save()

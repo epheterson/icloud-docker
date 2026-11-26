@@ -13,7 +13,7 @@ from src.shared_albums.manifest import ManifestItem
 from src.shared_albums.photo_index import PhotoIndex
 from src.shared_albums.reconcile import reconcile
 from src.shared_albums.state import SharedAlbumsState
-from tests.shared_albums_fakes import TAKEN
+from tests.shared_albums_fakes import TAKEN, entry
 
 STILL = "Shared Albums/Beach Week/IMG_8812.JPG"
 VIDEO = "Shared Albums/Beach Week/IMG_8812.MOV"
@@ -55,22 +55,12 @@ class Scene:
             self.add_library_copy()
 
     def add_library_copy(self, **overrides):
-        entry = {
-            "library": "PrimarySync",
-            "path": LIBRARY_STILL,
-            "taken": TAKEN,
-            "stem": "IMG_8812",
-            "kind": "photo",
-            "fingerprint": "library-fp",
-            "pixels": 12_000_000,
-            "asset_id": "L1",
-        }
-        entry.update(overrides)
-        self.index.add(**entry)
-        _write(self.root, entry["path"], b"original" * 100)
+        found = entry(**{"path": LIBRARY_STILL, "fingerprint": "library-fp", "asset_id": "L1", **overrides})
+        self.index.add(found)
+        _write(self.root, found.path, b"original" * 100)
 
     def add_library_video(self):
-        self.index.add("PrimarySync", LIBRARY_VIDEO, TAKEN, "IMG_8812", "video", None, 0, "live_video", "L1")
+        self.index.add(entry(path=LIBRARY_VIDEO, kind="video", fingerprint=None, pixels=0, variant="live_video", asset_id="L1"))
         _write(self.root, LIBRARY_VIDEO, b"lv" * 50)
 
     def run(self, items=None, safe=True, bin_=None, just_written=frozenset(), index="scene"):
@@ -246,7 +236,7 @@ class TestGuards:
         scene.item = replace(scene.item, size=None)
         os.symlink(os.path.join(scene.root, "Shared Albums"), os.path.join(scene.root, "Sam"))
         scene.add_library_copy(path="Sam/Beach Week/IMG_8812.JPG")
-        scene.index.add("PrimarySync", "SHARED ALBUMS/BEACH WEEK/img_8812.jpg", TAKEN, "IMG_8812", "photo", None, 5)
+        scene.index.add(entry(path="SHARED ALBUMS/BEACH WEEK/img_8812.jpg", fingerprint=None, pixels=5))
         assert scene.run()[0].removed == 0
         assert scene.exists(STILL)
 
@@ -377,7 +367,7 @@ class TestLivePhotoVideo:
 
     def test_a_library_video_that_is_the_album_video_itself_is_not_a_match(self, tmp_path):
         scene = Scene(tmp_path, live=True)
-        scene.index.add("PrimarySync", VIDEO, TAKEN, "IMG_8812", "video", None, 0, "live_video", "L1")
+        scene.index.add(entry(path=VIDEO, kind="video", fingerprint=None, pixels=0, variant="live_video", asset_id="L1"))
         result, items = scene.run()
         assert scene.exists(VIDEO)
         assert items["A1"][0].live_video == VIDEO

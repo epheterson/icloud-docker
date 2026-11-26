@@ -458,9 +458,6 @@ def _sync_photos(config, photos, recorder):
         bool(filters.get("fallback_to_original")) and "original" not in file_sizes,
     )
     files = set()
-    if recorder is not None:
-        # Filters that hide some photos of a library mean the index cannot vouch for it.
-        recorder.narrowed = bool(filters["albums"] or filters["extensions"]) or "original" not in file_sizes
     download_all = config_parser.get_photos_all_albums(config=config)
     use_hardlinks = config_parser.get_photos_use_hardlinks(config=config)
     libraries = filters["libraries"] if filters["libraries"] is not None else photos.libraries

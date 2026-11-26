@@ -1,49 +1,23 @@
 """Tests for planning one copy of each shared album photo."""
 
 import os
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
 
 from src.shared_albums import plan as plan_module
 from src.shared_albums.manifest import ManifestItem
-from src.shared_albums.photo_index import PhotoIndex
 from src.shared_albums.plan import Plan, Planner, known_from_items, photo_keys, register
-from src.shared_albums.state import AlbumState, SharedAlbumsState
-from tests.shared_albums_fakes import TAKEN, FakeAsset
+from src.shared_albums.state import SharedAlbumsState
+from tests.shared_albums_fakes import TAKEN, FakeAsset, album_state, entries_of, entry, index_of
 
 
 def _state(**folders):
     state = SharedAlbumsState(path="unused")
     for guid, folder in folders.items():
-        state.albums[guid] = AlbumState(
-            guid=guid,
-            name=folder,
-            folder=folder,
-            ctag="t1",
-            owner=None,
-            created=None,
-            added="2026-12-01",
-        )
+        state.albums[guid] = album_state(guid, folder)
     return state
-
-
-def _index(*entries):
-    index = PhotoIndex("unused")
-    for entry in entries:
-        index.add(
-            **{
-                "library": "PrimarySync",
-                "path": "Sam/2025/07/04/IMG_8812.HEIC",
-                "taken": TAKEN,
-                "stem": "IMG_8812",
-                "kind": "photo",
-                "fingerprint": "fp-beach-1",
-                "pixels": 12_000_000,
-                **entry,
-            },
-        )
-    return index
 
 
 def _run(relisted, state=None, index=None, existing=None, root=None, names=None):
@@ -160,33 +134,33 @@ class TestOddAssets:
 class TestAgainstTheLibrary:
     def test_library_match_by_time_and_name_skips_download(self):
         asset = FakeAsset("S1", fingerprint="different")
-        result = _run({"A1": [asset]}, index=_index({}))
+        result = _run({"A1": [asset]}, index=index_of({}))
         item = result.items["A1"][0]
         assert result.downloads == []
         assert (item.file, item.in_library, item.match) == ("Sam/2025/07/04/IMG_8812.HEIC", True, "time and name")
 
     def test_library_fingerprint_match_skips_download(self):
         asset = FakeAsset("S1", filename="IMG_0001.JPG", created=TAKEN + timedelta(days=3))
-        result = _run({"A1": [asset]}, index=_index({}))
+        result = _run({"A1": [asset]}, index=index_of({}))
         assert result.downloads == []
         assert result.items["A1"][0].match == "fingerprint"
 
     def test_fingerprint_tier_can_be_switched_off(self, monkeypatch):
         monkeypatch.setattr(plan_module, "MATCH_BY_FINGERPRINT", False)
         asset = FakeAsset("S1", filename="IMG_0001.JPG", created=TAKEN + timedelta(days=3))
-        result = _run({"A1": [asset]}, index=_index({}))
+        result = _run({"A1": [asset]}, index=index_of({}))
         assert len(result.downloads) == 1
         # Tier 2 still works with it off.
-        again = _run({"A1": [FakeAsset("S1", fingerprint="other")]}, index=_index({}))
+        again = _run({"A1": [FakeAsset("S1", fingerprint="other")]}, index=index_of({}))
         assert again.items["A1"][0].match == "time and name"
 
     def test_only_original_entries_match(self):
-        result = _run({"A1": [FakeAsset("S1")]}, index=_index({"variant": "full"}))
+        result = _run({"A1": [FakeAsset("S1")]}, index=index_of({"variant": "full"}))
         assert len(result.downloads) == 1
         assert result.unsure == []
 
     def test_best_library_copy_wins(self):
-        index = _index({"path": "Alex/small.HEIC", "pixels": 100}, {"path": "Sam/big.HEIC", "pixels": 9_000_000})
+        index = index_of({"path": "Alex/small.HEIC", "pixels": 100}, {"path": "Sam/big.HEIC", "pixels": 9_000_000})
         result = _run({"A1": [FakeAsset("S1")]}, index=index)
         assert result.items["A1"][0].file == "Sam/big.HEIC"
 
@@ -194,7 +168,7 @@ class TestAgainstTheLibrary:
         asset = FakeAsset("S1", contributed_by="person-alex")
         result = _run(
             {"A1": [asset]},
-            index=_index({"taken": TAKEN + timedelta(days=9), "fingerprint": "no"}),
+            index=index_of({"taken": TAKEN + timedelta(days=9), "fingerprint": "no"}),
             names={"person-alex": "Alex"},
         )
         assert len(result.downloads) == 1
@@ -215,41 +189,41 @@ class TestAgainstTheLibrary:
     def test_a_library_file_that_is_gone_is_not_a_match(self, tmp_path):
         (tmp_path / "Sam" / "2025" / "07" / "04").mkdir(parents=True)
         path = tmp_path / "Sam/2025/07/04/IMG_8812.HEIC"
-        assert len(_run({"A1": [FakeAsset("S1")]}, index=_index({}), root=str(tmp_path)).downloads) == 1
+        assert len(_run({"A1": [FakeAsset("S1")]}, index=index_of({}), root=str(tmp_path)).downloads) == 1
         path.write_bytes(b"")
-        assert len(_run({"A1": [FakeAsset("S1")]}, index=_index({}), root=str(tmp_path)).downloads) == 1, "empty file"
+        assert len(_run({"A1": [FakeAsset("S1")]}, index=index_of({}), root=str(tmp_path)).downloads) == 1, "empty file"
         path.write_bytes(b"x")
-        assert _run({"A1": [FakeAsset("S1")]}, index=_index({}), root=str(tmp_path)).downloads == []
+        assert _run({"A1": [FakeAsset("S1")]}, index=index_of({}), root=str(tmp_path)).downloads == []
 
     def test_kind_must_agree_for_a_time_and_name_match(self):
         movie = FakeAsset("S1", fingerprint="x", item_type="movie", filename="IMG_8812.MOV")
-        result = _run({"A1": [movie]}, index=_index({}))
+        result = _run({"A1": [movie]}, index=index_of({}))
         assert len(result.downloads) == 1
 
 
 class TestUnsure:
     def test_same_second_other_name_is_queued_for_a_visual_check_and_downloaded(self):
         asset = FakeAsset("S1", fingerprint="x", filename="IMG_5555.JPG")
-        result = _run({"A1": [asset]}, index=_index({}))
+        result = _run({"A1": [asset]}, index=index_of({}))
         assert len(result.downloads) == 1
         assert [(a.id, e.path) for a, e in result.unsure] == [("S1", "Sam/2025/07/04/IMG_8812.HEIC")]
 
     def test_same_name_time_off_by_whole_hours_is_unsure(self):
         asset = FakeAsset("S1", fingerprint="x", created=TAKEN + timedelta(hours=7))
-        result = _run({"A1": [asset]}, index=_index({}))
+        result = _run({"A1": [asset]}, index=index_of({}))
         assert len(result.downloads) == 1
         assert len(result.unsure) == 1
 
     def test_same_name_far_in_time_is_not_unsure(self):
         asset = FakeAsset("S1", fingerprint="x", created=TAKEN + timedelta(days=2))
-        assert _run({"A1": [asset]}, index=_index({})).unsure == []
+        assert _run({"A1": [asset]}, index=index_of({})).unsure == []
 
     def test_other_kind_at_the_same_second_is_not_unsure(self):
         movie = FakeAsset("S1", fingerprint="x", item_type="movie", filename="CLIP.MOV")
-        assert _run({"A1": [movie]}, index=_index({})).unsure == []
+        assert _run({"A1": [movie]}, index=index_of({})).unsure == []
 
     def test_photo_without_a_capture_time_has_nothing_to_compare(self):
-        result = _run({"A1": [FakeAsset("S1", created=None, fingerprint="x")]}, index=_index({}))
+        result = _run({"A1": [FakeAsset("S1", created=None, fingerprint="x")]}, index=index_of({}))
         assert result.unsure == []
         assert result.items["A1"][0].taken is None
 
@@ -295,7 +269,7 @@ class TestFiles:
 
     def test_a_library_still_without_its_own_video_gets_the_albums_video(self):
         live = {"size": 500, "type": "com.apple.quicktime-movie"}
-        result = _run({"A1": [FakeAsset("S1", live_video=live)]}, index=_index({}))
+        result = _run({"A1": [FakeAsset("S1", live_video=live)]}, index=index_of({}))
         assert [(d.rel_path, d.version) for d in result.downloads] == [
             ("Shared Albums/Beach Week/IMG_8812.MOV", "live_video"),
         ]
@@ -305,7 +279,7 @@ class TestFiles:
 
     def test_a_library_still_with_its_own_video_points_at_it(self):
         live = {"size": 500, "type": "com.apple.quicktime-movie"}
-        index = _index(
+        index = index_of(
             {"asset_id": "L1"},
             {"path": "Sam/2025/07/04/IMG_8812.MOV", "kind": "video", "variant": "live_video", "asset_id": "L1"},
         )
@@ -508,7 +482,7 @@ class TestUnsureCandidates:
             existing, "fp-beach-1", int(TAKEN.timestamp()), 1000, "IMG_5555", "Shared Albums/Beach Week/IMG_5555.JPG",
         )
         asset = FakeAsset("S1", filename="IMG_5555.JPG")
-        result = _run({"A1": [asset]}, index=_index({}), existing=existing)
+        result = _run({"A1": [asset]}, index=index_of({}), existing=existing)
         assert result.downloads == []
         assert [(a.id, e.path) for a, e in result.unsure] == [("S1", "Sam/2025/07/04/IMG_8812.HEIC")]
 
@@ -517,7 +491,7 @@ class TestUnsureCandidates:
             {"path": f"Lib/{n}.HEIC", "stem": f"OTHER_{n}", "pixels": n, "fingerprint": f"x{n}"} for n in range(1, 9)
         ]
         asset = FakeAsset("S1", fingerprint="nope", filename="IMG_5555.JPG")
-        result = _run({"A1": [asset]}, index=_index(*entries))
+        result = _run({"A1": [asset]}, index=index_of(*entries))
         paths = [e.path for _, e in result.unsure]
         assert paths == [f"Lib/{n}.HEIC" for n in range(8, 3, -1)]
 
@@ -526,11 +500,9 @@ class TestLibraryLiveVideo:
     def _library(self, with_video=True, root=None):
         from src.shared_albums.plan import Library
 
-        index = _index({"asset_id": "L1"})
+        index = index_of({"asset_id": "L1"})
         if with_video:
-            index.add(
-                "PrimarySync", "Sam/2025/07/04/IMG_8812.MOV", TAKEN, "IMG_8812", "video", None, 0, "live_video", "L1",
-            )
+            index.add(entry(path="Sam/2025/07/04/IMG_8812.MOV", kind="video", fingerprint=None, pixels=0, variant="live_video", asset_id="L1"))
         return Library(index, root)
 
     def test_the_libraries_own_video_is_found_by_asset_id(self):
@@ -540,13 +512,13 @@ class TestLibraryLiveVideo:
 
     def test_no_video_entry_means_none(self):
         library = self._library(with_video=False)
-        assert library.live_video(library.index.entries()[0]) is None
+        assert library.live_video(entries_of(library.index)[0]) is None
 
     def test_another_assets_video_is_not_this_ones(self):
         library = self._library()
-        other = library.index.entries()[0].__class__(**{**library.index.entries()[0].__dict__, "asset_id": "L2"})
+        other = replace(entries_of(library.index)[0], asset_id="L2")
         assert library.live_video(other) is None
-        assert library.live_video(library.index.entries()[0].__class__(**{**other.__dict__, "asset_id": ""})) is None
+        assert library.live_video(replace(other, asset_id="")) is None
 
     def test_a_video_file_that_is_gone_is_not_found(self, tmp_path):
         library = self._library(root=str(tmp_path))
@@ -556,4 +528,4 @@ class TestLibraryLiveVideo:
     def test_without_an_index_there_is_nothing(self):
         from src.shared_albums.plan import Library
 
-        assert Library(None, None).live_video(self._library().index.entries()[0]) is None
+        assert Library(None, None).live_video(entries_of(self._library().index)[0]) is None

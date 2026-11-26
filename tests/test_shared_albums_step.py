@@ -16,7 +16,7 @@ from src.shared_albums import photo_index, step
 from src.shared_albums.photo_index import PhotoIndex
 from src.shared_albums.state import SharedAlbumsState
 from src.shared_albums.step import SharedAlbumsResult, sync_shared_albums
-from tests.shared_albums_fakes import TAKEN, FakeAsset, FakeSharedAlbum, FakeSharedStreams
+from tests.shared_albums_fakes import TAKEN, FakeAsset, FakeSharedAlbum, FakeSharedStreams, entry
 
 DAY = timedelta(days=1)
 NO_SERVICE = "no sharedstreams"
@@ -184,7 +184,7 @@ class TestCycle:
         with open(library_file, "wb") as f:
             f.write(b"full size original")
         index = PhotoIndex(env.index_path)
-        index.add("PrimarySync", "Sam/2025/IMG_8813.HEIC", TAKEN + DAY, "IMG_8813", "photo", "other-fp", 12_000_000)
+        index.add(entry(path="Sam/2025/IMG_8813.HEIC", taken=TAKEN + DAY, stem="IMG_8813", fingerprint="other-fp"))
         index.save()
 
         result = env.cycle(FakeSharedStreams([_beach()]))
@@ -630,7 +630,7 @@ class TestLostFiles:
         with open(library_file, "wb") as f:
             f.write(b"full size original")
         index = PhotoIndex(env.index_path)
-        index.add("PrimarySync", "Sam/2025/IMG_8813.HEIC", TAKEN + DAY, "IMG_8813", "photo", "other-fp", 12_000_000)
+        index.add(entry(path="Sam/2025/IMG_8813.HEIC", taken=TAKEN + DAY, stem="IMG_8813", fingerprint="other-fp"))
         index.save()
         return library_file
 
@@ -778,7 +778,7 @@ class TestOneCopyAcrossCycles:
             os.remove(path)
         index = PhotoIndex(env.index_path)
         if present:
-            index.add("PrimarySync", self.LIBRARY, TAKEN, "IMG_8812", "photo", "library-fp", 12_000_000, asset_id="L1")
+            index.add(entry(path=self.LIBRARY, stem="IMG_8812", fingerprint="library-fp", asset_id="L1"))
         index.mark_complete({"PrimarySync"})
         index.save()
 
@@ -840,6 +840,27 @@ class TestOneCopyAcrossCycles:
         index.save()
         env.cycle(service, config)
         assert os.path.exists(album_file)
+
+    @pytest.mark.parametrize(
+        "filters",
+        [{"albums": ["Favorites"]}, {"extensions": ["jpg"]}, {"file_sizes": ["medium"]}],
+        ids=["albums", "extensions", "no original"],
+    )
+    def test_nothing_is_removed_when_filters_hide_some_photos(self, env, filters):
+        config = {
+            "photos": {
+                "destination": env.photos,
+                "shared_albums": True,
+                "filters": {"libraries": ["PrimarySync"], **filters},
+            },
+        }
+        service = FakeSharedStreams([self._album()])
+        album_file = env.path("Shared Albums", "Beach Week", "IMG_8812.JPG")
+        self._library(env, present=False)
+        env.cycle(service, config)
+        self._library(env, present=True)
+        env.cycle(service, config)
+        assert os.path.exists(album_file), "the index cannot say the library is complete"
 
     def test_with_no_filters_every_listed_library_must_be_complete(self, env):
         album = self._album()
@@ -910,7 +931,7 @@ class TestVisualCheckEndToEnd:
             f.write(b"original")
         index = PhotoIndex(env.index_path)
         stem = os.path.splitext(os.path.basename(library))[0]
-        index.add("PrimarySync", library, taken, stem, "photo", "other-fp", 12_000_000, asset_id="L1")
+        index.add(entry(path=library, taken=taken, stem=stem, fingerprint="other-fp", asset_id="L1"))
         index.mark_complete({"PrimarySync"})
         index.save()
 

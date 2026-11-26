@@ -4,6 +4,9 @@ import io
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+from src.shared_albums.photo_index import Entry, PhotoIndex
+from src.shared_albums.state import AlbumState
+
 TAKEN = datetime(2025, 7, 4, 13, 22, 10, tzinfo=UTC)
 ADDED = datetime(2025, 7, 5, 18, 2, 11, tzinfo=UTC)
 
@@ -109,3 +112,48 @@ class FakeSharedStreams:
 
     def views(self, albums):
         pass
+
+
+def entry(**overrides):
+    """A library photo index ``Entry``; ``taken`` may be a datetime."""
+    values = {
+        "library": "PrimarySync",
+        "path": "Sam/2025/07/04/IMG_8812.HEIC",
+        "taken": TAKEN,
+        "stem": "IMG_8812",
+        "kind": "photo",
+        "fingerprint": "fp-beach-1",
+        "pixels": 12_000_000,
+        **overrides,
+    }
+    if isinstance(values["taken"], datetime):
+        values["taken"] = int(values["taken"].timestamp())
+    return Entry(**values)
+
+
+def index_of(*overrides):
+    """A photo index holding one entry per dict of overrides (see ``entry``)."""
+    index = PhotoIndex("unused")
+    for values in overrides:
+        index.add(entry(**values))
+    return index
+
+
+def entries_of(index):
+    """Every entry of an index, in capture order."""
+    return [e for _, found in sorted(index._by_second.items()) for e in found]  # noqa: SLF001
+
+
+def album_state(guid="A1", name="Beach Week", **overrides):
+    """An ``AlbumState``; the folder is the name unless given."""
+    values = {
+        "guid": guid,
+        "name": name,
+        "folder": name,
+        "ctag": "t1",
+        "owner": None,
+        "created": None,
+        "added": "2026-12-01",
+        **overrides,
+    }
+    return AlbumState(**values)

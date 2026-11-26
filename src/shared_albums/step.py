@@ -282,11 +282,10 @@ def _write_manifest(
     write_if_changed(_manifest_path(root, album.folder), build_manifest(album, [*items, *vanished], _SUBSCRIBERS))
 
 
-def _backed_up_libraries(config: dict, api: Any) -> set[str] | None:
+def _backed_up_libraries(filters: dict, api: Any) -> set[str] | None:
     """The libraries the photo pass backs up, or None when they cannot be listed."""
-    configured = config_parser.get_photos_filters(config=config)["libraries"]
-    if configured is not None:
-        return set(configured)
+    if filters["libraries"] is not None:
+        return set(filters["libraries"])
     try:
         return set(api.photos.libraries)
     except Exception:  # noqa: BLE001 - not knowing which libraries are backed up means nothing is safe to remove
@@ -297,12 +296,15 @@ def _is_safe_to_remove(config: dict, api: Any, index: photo_index.PhotoIndex | N
     """Whether the index vouches for every backed-up library, so a missing library copy means something.
 
     The index is written by the photo pass that has just run, and marks a library complete only
-    if it did not fail, was not still being indexed, had no failed download and was not narrowed
-    by album, extension or size filters.
+    if it did not fail, was not still being indexed and had no failed download. Filters that hide
+    some photos of a library (albums, extensions, no ``original`` size) mean it cannot vouch for it.
     """
     if index is None:
         return False
-    libraries = _backed_up_libraries(config, api)
+    filters = config_parser.get_photos_filters(config=config)
+    if filters["albums"] or filters["extensions"] or "original" not in (filters.get("file_sizes") or []):
+        return False
+    libraries = _backed_up_libraries(filters, api)
     return bool(libraries) and index.complete_for(libraries)
 
 
