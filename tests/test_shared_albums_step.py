@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from icloudpy.exceptions import ICloudPyServiceNotActivatedException
 
 import tests
 from src import read_config, sync, web_signals
@@ -18,6 +19,7 @@ from src.shared_albums.step import SharedAlbumsResult, sync_shared_albums
 from tests.shared_albums_fakes import TAKEN, FakeAsset, FakeSharedAlbum, FakeSharedStreams
 
 DAY = timedelta(days=1)
+NO_SERVICE = "no sharedstreams"
 
 
 class Env:
@@ -452,6 +454,7 @@ class TestRenameCrashWindow:
         service = FakeSharedStreams([beach])
         env.cycle(service)
         beach.name = "Beach Week 2025"
+        beach.ctag = "t2"
         with patch("src.shared_albums.step.download", side_effect=RuntimeError("crash")), pytest.raises(RuntimeError):
             env.cycle(service)
         assert os.path.isdir(env.path("Shared Albums", "Beach Week 2025"))
@@ -898,3 +901,120 @@ class TestVisualCheckEndToEnd:
             self._run(env, config, album, service, photos)
         assert env.state().pairs == {}
         assert os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_5555.JPG"))
+
+
+class TestOneAlbumAtATime:
+    def test_each_album_is_downloaded_before_the_next_is_listed(self, env):
+        # Apple's download URLs expire; listing every album first would let them die while waiting.
+        events = []
+        beach, hike = _beach(), _hike()
+        for album in (beach, hike):
+            listed = album.assets
+
+            def logged_listing(page_size=500, album=album, listed=listed):
+                events.append(("list", album.guid))
+                yield from listed(page_size)
+
+            album.assets = logged_listing
+            for asset in album.assets_list:
+                fetch = asset.download
+
+                def logged_fetch(version="original", asset=asset, fetch=fetch, **kwargs):
+                    events.append(("get", asset.id))
+                    return fetch(version, **kwargs)
+
+                asset.download = logged_fetch
+
+        env.cycle(FakeSharedStreams([beach, hike]))
+
+        assert events == [("list", "A1"), ("get", "S1"), ("get", "S2"), ("list", "A2"), ("get", "S3")]
+
+    def test_the_second_album_points_at_a_file_the_first_downloaded(self, env):
+        env.cycle(FakeSharedStreams([_beach(), _hike()]))
+        assert env.manifest("Hike")["items"][0]["file"] == "Shared Albums/Beach Week/IMG_8812.JPG"
+
+    def test_an_album_that_cannot_be_listed_does_not_hold_up_the_ones_after_it(self, env):
+        beach, hike = _beach(), _hike()
+        beach.error = TimeoutError("page 2")
+        result = env.cycle(FakeSharedStreams([beach, hike]))
+        assert result == SharedAlbumsResult(albums=2, new=2, failed=1)
+        assert os.path.exists(os.path.join(env.root, "Hike.json"))
+
+
+class TestExpiredUrls:
+    @staticmethod
+    def _gone(version):
+        msg = "Gone (410)"
+        raise OSError(msg)
+
+    def test_an_expired_url_is_listed_again_and_never_counts_toward_unavailable(self, env):
+        beach = _beach()
+        beach.assets_list[1].body = self._gone
+        service = FakeSharedStreams([beach])
+
+        for _ in range(5):
+            result = env.cycle(service)
+            assert result.failed == 1
+
+        state = env.state()
+        assert state.failures == {}
+        assert state.albums["A1"].ctag is None, "so the next cycle lists it, and Apple signs fresh URLs"
+        assert state.rootctag is None
+        item = env.manifest("Beach Week")["items"][1]
+        assert item["file"] is None
+        assert "unavailable" not in item
+
+        beach.assets_list[1].body = None
+        assert env.cycle(service).new == 1
+        assert env.manifest("Beach Week")["items"][1]["file"] == "Shared Albums/Beach Week/IMG_8813.JPG"
+        assert env.state().albums["A1"].ctag == "t1"
+
+    def test_an_expired_url_keeps_the_count_of_other_failures_where_it_was(self, env):
+        beach = _beach()
+        beach.assets_list[1].body = TestPermanentFailures._boom  # noqa: SLF001
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        beach.assets_list[1].body = self._gone
+        env.cycle(service)
+        assert env.state().failures["S2"]["count"] == 1
+
+
+class TestOddAssets:
+    def test_one_odd_asset_leaves_the_rest_of_the_cycle_alone(self, env):
+        class Odd:
+            id = "S7"
+            position = 3
+
+            @property
+            def filename(self):
+                msg = "odd"
+                raise ValueError(msg)
+
+        beach = _beach()
+        beach.assets_list.append(Odd())
+        service = FakeSharedStreams([beach, _hike()])
+
+        result = env.cycle(service)
+
+        assert result == SharedAlbumsResult(albums=2, new=3, failed=1)
+        items = env.manifest("Beach Week")["items"]
+        assert [i["id"] for i in items] == ["S1", "S2", "S7"]
+        assert items[2]["file"] is None
+        assert "unavailable" not in items[2]
+        state = env.state()
+        assert state.albums["A1"].ctag is None, "listed again next cycle"
+        assert state.albums["A2"].ctag == "t5"
+        assert state.rootctag is None
+
+
+class TestServiceNotActivated:
+    def test_a_missing_webservice_is_said_once_and_skipped(self, env, caplog):
+        class Api:
+            @property
+            def shared_albums(self):
+                raise ICloudPyServiceNotActivatedException(NO_SERVICE)
+
+        assert sync_shared_albums(env.config, Api(), env.photos) is None
+        assert sync_shared_albums(env.config, Api(), env.photos) is None
+        assert caplog.text.count("Shared Albums is on") == 1
+        assert not os.path.exists(env.photos)

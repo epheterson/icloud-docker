@@ -8,7 +8,7 @@ import pytest
 from src.shared_albums import plan as plan_module
 from src.shared_albums.manifest import ManifestItem
 from src.shared_albums.photo_index import PhotoIndex
-from src.shared_albums.plan import known_from_items, photo_keys, plan, register
+from src.shared_albums.plan import Plan, Planner, known_from_items, photo_keys, register
 from src.shared_albums.state import AlbumState, SharedAlbumsState
 from tests.shared_albums_fakes import TAKEN, FakeAsset
 
@@ -47,7 +47,17 @@ def _index(*entries):
 
 
 def _run(relisted, state=None, index=None, existing=None, root=None, names=None):
-    return plan(relisted, state or _state(A1="Beach Week", A2="Hike"), index, existing or {}, root=root, names=names)
+    """Plan the albums in order, as the step does, and merge what each one decided."""
+    state = state or _state(A1="Beach Week", A2="Hike")
+    planner = Planner(index, existing or {}, root)
+    merged = Plan()
+    for guid, assets in relisted.items():
+        one = planner.plan_album(guid, state.albums[guid].folder, assets, names)
+        merged.downloads += one.downloads
+        merged.unsure += one.unsure
+        merged.items.update(one.items)
+        merged.broken.update(one.broken)
+    return merged
 
 
 class TestAcrossAlbums:
@@ -100,6 +110,51 @@ class TestAcrossAlbums:
         existing = {}
         _run({"A1": [FakeAsset("S1")]}, existing=existing)
         assert existing == {}
+
+
+class TestOddAssets:
+    class Odd:
+        """An asset whose fields cannot be read."""
+
+        id = "S7"
+        position = 1
+
+        @property
+        def filename(self):
+            msg = "odd"
+            raise ValueError(msg)
+
+    def test_one_odd_asset_is_noted_and_the_rest_of_the_album_is_planned(self):
+        result = _run({"A1": [self.Odd(), FakeAsset("S1", position=2)]})
+        assert [d.rel_path for d in result.downloads] == ["Shared Albums/Beach Week/IMG_8812.JPG"]
+        odd, fine = result.items["A1"]
+        assert (odd.id, odd.file, odd.unavailable) == ("S7", None, None)
+        assert fine.file == "Shared Albums/Beach Week/IMG_8812.JPG"
+        assert result.broken == {"A1": 1}
+
+    def test_an_asset_with_no_readable_id_leaves_no_item(self):
+        class Worse(self.Odd):
+            @property
+            def id(self):
+                msg = "odd"
+                raise ValueError(msg)
+
+            @property
+            def position(self):
+                raise ValueError
+
+        result = _run({"A1": [Worse(), FakeAsset("S1", position=2)]})
+        assert [i.id for i in result.items["A1"]] == ["S1"]
+        assert result.broken == {"A1": 1}
+
+    def test_an_unreadable_live_photo_queues_neither_still_nor_video(self):
+        live = {"size": 500, "type": "com.apple.quicktime-movie"}
+        bad = FakeAsset("S1", live_video=live)
+        bad.size = None
+        bad.created = "not a date"
+        result = _run({"A1": [bad]})
+        assert result.downloads == []
+        assert result.broken == {"A1": 1}
 
 
 class TestAgainstTheLibrary:

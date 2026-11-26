@@ -10,9 +10,11 @@ leaves that album exactly as it was, to be tried again next cycle.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+
+from icloudpy.exceptions import ICloudPyServiceNotActivatedException
 
 from src import config_parser, get_logger, recycle_bin
 from src.shared_albums import SHARED_ALBUMS_FOLDER, photo_index
@@ -40,6 +42,9 @@ LOGGER = get_logger()
 _SUBSCRIBERS = ["main"]
 # A file that has failed this many cycles in a row is marked unavailable and stops holding back tags.
 UNAVAILABLE_AFTER = 3
+# Failures that say "this link is dead", not "this file is bad": the album is listed again for a fresh
+# link, however often that happens, and the failure never counts toward UNAVAILABLE_AFTER.
+EXPIRED_REASONS = frozenset({"gone_410"})
 _missing_service_logged = False
 
 
@@ -93,7 +98,7 @@ def _register_albums(state: SharedAlbumsState, listing: Listing, root: str, toda
 
     New albums get a folder; a renamed album gets its folder and manifest
     moved (and every manifest repointed), or keeps the old folder when the
-    target is taken; an album that came back loses its ``removed`` date.
+    target is taken.
 
     Returns:
         Guids of albums whose name changed
@@ -116,10 +121,6 @@ def _register_albums(state: SharedAlbumsState, listing: Listing, root: str, toda
             continue
         known.owner = album.owner_first_name or known.owner
         known.created = known.created or created
-        if album.guid not in listing.failed:
-            # Back again. Left as it was when the listing failed, so the next cycle still
-            # sees an album that came back and lists it.
-            known.removed = None
         if album.name and album.name != known.name:
             folder = assign_folder(state, album)
             known.name = album.name
@@ -231,7 +232,8 @@ def _count_failures(state: SharedAlbumsState, plan: Any, result: Any) -> dict[st
 
     An asset that fails in several cycles in a row (Apple has no original, a name too long
     for the disk) must not hold back its album's tag and the cursor forever; one that
-    arrives clears its count.
+    arrives clears its count. An expired link (``EXPIRED_REASONS``) is not the file's fault:
+    it is never counted, so it can never make a photo unavailable.
 
     Returns:
         ``rel_path -> reason`` for the failed files that are now unavailable
@@ -241,15 +243,20 @@ def _count_failures(state: SharedAlbumsState, plan: Any, result: Any) -> dict[st
     for item in plan.downloads:
         if item.rel_path not in failed_paths and item.asset.id not in failed_assets:
             state.failures.pop(item.asset.id, None)
+    counted: set[str] = set()
     for item in result.failed:
+        reason = result.reasons.get(item.rel_path, "download_error")
+        if reason in EXPIRED_REASONS:
+            continue
         record = state.failures.setdefault(item.asset.id, {"count": 0, "reason": ""})
-        record["reason"] = result.reasons.get(item.rel_path, "download_error")
-    for asset_id in failed_assets:
-        state.failures[asset_id]["count"] += 1
+        record["reason"] = reason
+        if item.asset.id not in counted:  # a Live Photo's still and video fail as one asset
+            record["count"] += 1
+            counted.add(item.asset.id)
     return {
         item.rel_path: state.failures[item.asset.id]["reason"]
         for item in result.failed
-        if state.failures[item.asset.id]["count"] >= UNAVAILABLE_AFTER
+        if state.failures.get(item.asset.id, {}).get("count", 0) >= UNAVAILABLE_AFTER
     }
 
 
@@ -313,10 +320,14 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
     settings = config_parser.get_photos_shared_albums(config=config)
     if settings is None:
         return None
-    service = getattr(api, "shared_albums", None)
-    if service is None:
+    try:
+        service = api.shared_albums
+    except (AttributeError, ICloudPyServiceNotActivatedException) as e:
         if not _missing_service_logged:
-            LOGGER.warning("Shared Albums is on, but this iCloudPy is too old to read them; update iCloudPy to use it.")
+            LOGGER.warning(
+                "Shared Albums is on, but this iCloudPy is too old to read them or the account has no "
+                f"Shared Albums service ({type(e).__name__}); skipping it.",
+            )
             _missing_service_logged = True
         return None
 
@@ -339,27 +350,40 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
         for album in listing.seen
         if getattr(album, "owner_person_id", None) and album.owner_first_name
     }
-    plan = planning.plan(listing.relisted, state, index, existing, root=photos_root, names=names)
-    result = download(
-        plan,
-        photos_root,
-        max_threads=config_parser.get_app_max_threads(config),
-        timeout=config_parser.get_photos_request_timeout(config),
-    )
-    failed_paths = {item.rel_path for item in result.failed}
-    # Recorded as ours at download time; a file the plan adopted never gets here.
-    just_written = {item.rel_path for item in plan.downloads if item.rel_path not in failed_paths}
-    state.written |= just_written
-    unavailable = _count_failures(state, plan, result)
-
-    by_guid = {album.guid: album for album in listing.seen}
-    for guid, items in plan.items.items():
-        items, incomplete = _apply_failures(items, failed_paths, unavailable)  # noqa: PLW2901
+    planner = planning.Planner(index, existing, photos_root)
+    run = _Run()
+    timeout = config_parser.get_photos_request_timeout(config)
+    for album in listing.pending:
+        # List, download and write one album before the next is listed: Apple's download
+        # links expire, and listing them all first would let the later ones die in the wait.
+        assets = listing.assets(album)
+        if assets is None:
+            continue
+        guid = album.guid
+        # Back again, now that it could be listed. Left marked when the listing fails, so the
+        # next cycle still sees an album that came back and lists it.
+        state.albums[guid].removed = None
+        plan = planner.plan_album(guid, state.albums[guid].folder, assets, names)
+        result = download(plan, photos_root, max_threads=config_parser.get_app_max_threads(config), timeout=timeout)
+        failed_paths = {item.rel_path for item in result.failed}
+        # Recorded as ours at download time; a file the plan adopted never gets here.
+        run.just_written |= {item.rel_path for item in plan.downloads if item.rel_path not in failed_paths}
+        state.written |= run.just_written
+        run.failed_paths |= failed_paths
+        run.unavailable |= _count_failures(state, plan, result)
+        items, incomplete = _apply_failures(plan.items[guid], run.failed_paths, run.unavailable)
         _write_manifest(state, guid, items, old_items[guid], root, today)
-        # A tag is saved only for an album that arrived whole, so a failure is retried.
-        if not incomplete:
-            state.albums[guid].ctag = by_guid[guid].ctag
-    for guid in renamed - set(plan.items):
+        # A tag is saved only for an album that arrived whole, so a failure is retried. An album
+        # that was listed for another reason than a moved tag is made to look moved.
+        incomplete = incomplete or guid in plan.broken
+        state.albums[guid].ctag = None if incomplete else album.ctag
+        run.written_guids.add(guid)
+        run.retrying += sum(1 for item in result.failed if item.rel_path not in run.unavailable)
+        run.broken += plan.broken.get(guid, 0)
+        run.new += sum(1 for item in plan.downloads if item.version == "original" and item.rel_path not in failed_paths)
+        run.unsure += plan.unsure
+        state.save()
+    for guid in renamed - run.written_guids:
         _write_manifest(state, guid, old_items[guid], old_items[guid], root, today)
     for guid in listing.gone:
         # Apple dropped the album. Its folder and manifest stay, with all three dates.
@@ -367,7 +391,7 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
         _write_manifest(state, guid, [], old_items[guid], root, today)
 
     # Settle candidate pairs by how they look (needs Pillow; bounded per cycle), then reconcile.
-    check_pairs(plan.unsure, state, api, service, timeout=config_parser.get_photos_request_timeout(config))
+    check_pairs(run.unsure, state, api, service, timeout=timeout)
     # One copy, always: where a library now holds a photo, its original replaces the album copy.
     # Last, and never for a file downloaded this cycle.
     replaced, reconciled = reconcile(
@@ -377,21 +401,36 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
         photos_root,
         recycle_bin.from_config(config, "photos"),
         _is_safe_to_remove(config, api, index),
-        just_written,
+        run.just_written,
     )
     for guid in replaced.changed:
         _write_items(state, guid, reconciled[guid], root)
 
-    retrying = [item for item in result.failed if item.rel_path not in unavailable]
-    nothing_failed = not listing.failed and not retrying
-    if nothing_failed:
+    if not (listing.failed or run.retrying or run.broken):
         state.rootctag = listing.rootctag
     state.save()
 
-    new = sum(1 for item in plan.downloads if item.version == "original" and item.rel_path not in failed_paths)
-    outcome = SharedAlbumsResult(albums=len(listing.seen), new=new, failed=len(listing.failed) + len(retrying))
+    outcome = SharedAlbumsResult(
+        albums=len(listing.seen),
+        new=run.new,
+        failed=len(listing.failed) + run.retrying + run.broken,
+    )
     _publish(outcome)
     return outcome
+
+
+@dataclass
+class _Run:
+    """What the albums of one cycle have added up to so far."""
+
+    just_written: set[str] = field(default_factory=set)
+    failed_paths: set[str] = field(default_factory=set)
+    unavailable: dict[str, str] = field(default_factory=dict)
+    written_guids: set[str] = field(default_factory=set)
+    unsure: list[Any] = field(default_factory=list)
+    new: int = 0
+    retrying: int = 0
+    broken: int = 0
 
 
 def _publish(outcome: SharedAlbumsResult) -> None:

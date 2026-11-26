@@ -28,6 +28,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from src import get_logger
 from src.shared_albums import SHARED_ALBUMS_FOLDER
 from src.shared_albums.manifest import (
     MATCH_FINGERPRINT,
@@ -42,7 +43,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from src.shared_albums.photo_index import Entry, PhotoIndex
-    from src.shared_albums.state import SharedAlbumsState
+
+LOGGER = get_logger()
 
 # Tier 1 of the library match: the same fingerprint. Whether a photo saved from
 # a shared album keeps the album's fingerprint is still to be measured on the
@@ -87,11 +89,14 @@ class Plan:
         unsure: Photos that might match a library photo (same second, another
             name; or same name, time off by whole hours). They are downloaded
             now; a later visual check may find them to be library copies.
+        broken: How many assets of each album could not be read; they are left
+            without a file and tried again next cycle, and the rest of the album goes on
     """
 
     downloads: list[Download] = field(default_factory=list)
     items: dict[str, list[ManifestItem]] = field(default_factory=dict)
     unsure: list[tuple[Any, Entry]] = field(default_factory=list)
+    broken: dict[str, int] = field(default_factory=dict)
 
 
 def _iso(moment: datetime | None) -> str | None:
@@ -250,8 +255,12 @@ class Library:
         return None
 
 
-class _Planner:
-    """Holds what one planning run has decided so far."""
+class Planner:
+    """Holds what one cycle has decided so far, album by album.
+
+    Albums are planned one at a time, in the order Apple lists them, so the first
+    album that holds a photo gets the file and the later ones point at it.
+    """
 
     def __init__(self, index: PhotoIndex | None, existing: dict[str, str], root: str | None):
         self.library = Library(index, root)
@@ -293,27 +302,30 @@ class _Planner:
         """The extension of a Live Photo's video, from its type; ``.MOV`` when unsure."""
         return _VIDEO_EXTENSIONS.get(live.get("type"), ".MOV")
 
-    def _queue_video(self, asset: Any, folder: str, still_rel: str) -> str:
+    def _queue_video(self, asset: Any, live: dict[str, Any], mtime: datetime | None, folder: str, still_rel: str) -> str:
         """Claim a path for a Live Photo's video, named after its still, and queue the download.
 
         Returns:
             The video's path relative to the photos destination
         """
-        live = asset.live_video
         video_name = f"{os.path.splitext(os.path.basename(still_rel))[0]}{self._live_extension(live)}"
         live_rel, adopted = self._claim(folder, video_name, live.get("size"))
         if not adopted:
-            self.plan.downloads.append(
-                Download(asset, live_rel, "live_video", asset.created or asset.added_date, live.get("size")),
-            )
+            self.plan.downloads.append(Download(asset, live_rel, "live_video", mtime, live.get("size")))
         return live_rel
 
     # -- one asset
 
     def asset(self, album_folder: str, asset: Any) -> ManifestItem:
-        """Decide one asset: point at a known file, point at a library file, or queue a download."""
+        """Decide one asset: point at a known file, point at a library file, or queue a download.
+
+        Everything is read from the asset first, so an asset that cannot be read fails
+        before anything is claimed or queued.
+        """
         fingerprint = asset.fingerprint
-        second = _second(asset.created)
+        created = asset.created
+        live = asset.live_video
+        second = _second(created)
         size = asset.size
         kind = "video" if asset.item_type == "movie" else "photo"
         default_extension = ".MOV" if kind == "video" else ".JPG"
@@ -323,19 +335,21 @@ class _Planner:
         facts = {
             "id": asset.id,
             "added": _iso(asset.added_date),
-            "taken": _iso(asset.created),
+            "taken": _iso(created),
             "kind": kind,
             "fingerprint": fingerprint,
             "size": size,
         }
+        mtime = created or asset.added_date
+        folder = f"{SHARED_ALBUMS_FOLDER}/{album_folder}"
 
         for key in photo_keys(fingerprint, second, size):
             if key in self.known:
                 still = self.known[key]
                 live_rel = self.known.get(f"{_LIVE_PREFIX}{still}")
-                if live_rel is None and asset.live_video:
+                if live_rel is None and live:
                     # The still is here but its video is not (never fetched, or deleted).
-                    live_rel = self._queue_video(asset, os.path.dirname(still), still)
+                    live_rel = self._queue_video(asset, live, mtime, os.path.dirname(still), still)
                     self.known[f"{_LIVE_PREFIX}{still}"] = live_rel
                 self.plan.unsure.extend((asset, e) for e in self.library.unsure(second, stem, kind))
                 return ManifestItem(file=still, live_video=live_rel, **facts)
@@ -344,20 +358,19 @@ class _Planner:
         if library is not None:
             entry, how = library
             live_rel = None
-            if asset.live_video:
+            if live:
                 # The library usually keeps no video of its own, so the album's video is kept.
                 own = self.library.live_video(entry)
-                live_rel = own.path if own else self._queue_video(asset, f"{SHARED_ALBUMS_FOLDER}/{album_folder}", filename)
+                live_rel = own.path if own else self._queue_video(asset, live, mtime, folder, filename)
             return ManifestItem(file=entry.path, live_video=live_rel, in_library=True, match=how, **facts)
 
         duplicate = _name_key(second, stem) in self.known
         self.plan.unsure.extend((asset, e) for e in self.library.unsure(second, stem, kind))
 
-        folder = f"{SHARED_ALBUMS_FOLDER}/{album_folder}"
         rel, adopted = self._claim(folder, filename, size)
         if not adopted:
-            self.plan.downloads.append(Download(asset, rel, "original", asset.created or asset.added_date, size))
-        live_rel = self._queue_video(asset, folder, rel) if asset.live_video else None
+            self.plan.downloads.append(Download(asset, rel, "original", mtime, size))
+        live_rel = self._queue_video(asset, live, mtime, folder, rel) if live else None
         register(self.known, fingerprint, second, size, stem, rel, live_rel)
         return ManifestItem(
             file=rel,
@@ -366,39 +379,42 @@ class _Planner:
             **facts,
         )
 
+    def plan_album(self, guid: str, folder: str, assets: list[Any], names: dict[str, str] | None = None) -> Plan:
+        """Plan one listed album.
 
-def plan(
-    relisted: dict[str, list[Any]],
-    state: SharedAlbumsState,
-    index: PhotoIndex | None,
-    existing: dict[str, str],
-    root: str | None = None,
-    names: dict[str, str] | None = None,
-) -> Plan:
-    """Plan the files and the manifest items of the albums that were listed this cycle.
+        Args:
+            guid: The album's id
+            folder: Its folder under ``Shared Albums/``
+            assets: Its assets as listed
+            names: First name of each person id, to say who added a photo
 
-    Args:
-        relisted: Assets by album guid, in the order Apple lists the albums; the
-            first album that holds a photo gets the file and the others point at it
-        state: Known albums; each album's ``folder`` must already be assigned
-        index: The household's library photos, or None when there is no usable
-            index (nothing then matches, so everything downloads)
-        existing: Files the album folders already hold, from ``known_from_items``
-        root: The photos destination, to check that library files are really there
-            and to adopt files a lost manifest forgot. Without it nothing is checked.
-        names: First name of each person id, to say who added a photo
-
-    Returns:
-        The plan. Albums are not marked removed or written here.
-    """
-    planner = _Planner(index, existing, root)
-    for guid, assets in relisted.items():
-        folder = state.albums[guid].folder
-        ordered = sorted(assets, key=lambda a: (a.position is None, a.position or 0))
+        Returns:
+            The plan for this album only: its downloads, its manifest items, and the
+            unsure pairs. The album is not marked removed or written here. An asset that
+            cannot be read gets an item with no file (so it is not mistaken for a
+            removed one) and is counted in ``broken``; it never stops the album.
+        """
+        self.plan = Plan()
         items = []
-        for asset in ordered:
-            item = planner.asset(folder, asset)
-            who = (names or {}).get(asset.contributed_by)
-            items.append(replace(item, added_by=who) if who else item)
-        planner.plan.items[guid] = items
-    return planner.plan
+        for asset in sorted(assets, key=_position):
+            try:
+                item = self.asset(folder, asset)
+                who = (names or {}).get(asset.contributed_by)
+                items.append(replace(item, added_by=who) if who else item)
+            except Exception as e:  # noqa: BLE001 - one odd asset must not stop the cycle
+                LOGGER.warning(f"A Shared Album photo could not be read and will be tried again: {type(e).__name__}")
+                self.plan.broken[guid] = self.plan.broken.get(guid, 0) + 1
+                try:
+                    items.append(ManifestItem(id=str(asset.id), file=None))
+                except Exception:  # noqa: BLE001, S110 - without an id there is nothing to record
+                    pass
+        self.plan.items[guid] = items
+        return self.plan
+
+
+def _position(asset: Any) -> tuple[bool, int]:
+    """Sort key for album order; an asset whose position cannot be read goes last."""
+    try:
+        return asset.position is None, asset.position or 0
+    except Exception:  # noqa: BLE001 - the asset is handled (and counted) when it is planned
+        return True, 0
