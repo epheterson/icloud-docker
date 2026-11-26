@@ -45,6 +45,7 @@ Photos sync is purely a download system. It writes to the local filesystem at th
 | `remove_obsolete_files(destination, tracked, ...)` | Delete local files absent from the run's tracked set; refuses above `obsolete_delete_limit_percent` |
 | `log_download_summary()` | Log the run's count of transfers that could not be verified |
 | `photo_index.start_pass(index, root)` / `record_photo(photo, size, path)` / `finish_pass(libraries, not_finished)` | With `photos.shared_albums` on, record each library photo the pass sees (existing or new) into `/config/photo-index.json`; every call is a no-op when it is off |
+| `build_manifest(album, items, subscribed_by)`, `write_if_changed(path, manifest)`, `mark_removed(old_items, current_ids, today)`, `read_items(path)` | `Shared Albums/<Album>.json`: every photo in album order with where its file is, plus the album's `created`, `added` and `removed` dates. Written atomically and only when the bytes change; a vanished photo or album is marked `removed` and its files stay |
 | `SharedAlbumsState.load()` / `.save()`, `assign_folder(state, album)`, `rename_on_disk(root, old, new)` | `/config/shared-albums.json`: the change cursor and every album ever seen; unique, filesystem-safe folder names (owner first name, then `(2)`, on a clash); renames move the folder and its manifest together and refuse when the target exists |
 
 ## File Size Variants
