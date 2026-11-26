@@ -103,8 +103,19 @@ class TestPhotoIndexFile:
         path.write_text(content)
         assert PhotoIndex.load(str(path)) is None
 
+    def test_index_from_the_second_format_loads_none(self, tmp_path):
+        path = tmp_path / "photo-index.json"
+        path.write_text(json.dumps({"version": 2, "complete": ["PrimarySync"], "entries": {}}))
+        assert PhotoIndex.load(str(path)) is None
+
+    def test_asset_id_round_trips(self, tmp_path):
+        index = PhotoIndex(str(tmp_path / "photo-index.json"))
+        _add(index, asset_id="ID-1")
+        index.save()
+        assert PhotoIndex.load(index.path).entries()[0].asset_id == "ID-1"
+
     def test_index_from_the_first_format_loads_none(self, tmp_path):
-        # Version 1 had no variant, so its entries could be thumbnails.
+        # Version 1 had no variant, so its entries could be thumbnails; version 2 had no asset ids.
         path = tmp_path / "photo-index.json"
         path.write_text(json.dumps({"version": 1, "complete": ["PrimarySync"], "entries": {}}))
         assert PhotoIndex.load(str(path)) is None
@@ -202,12 +213,25 @@ class TestRecording:
 
     def test_only_the_original_and_the_edit_are_indexed(self, tmp_path):
         recorder = self._recorder(tmp_path)
-        for size in ("thumb", "medium", "original_alt", "live_video_original"):
+        for size in ("thumb", "medium", "original_alt", "live_video_medium", "live_video_thumb"):
             recorder.record(_photo(), size, f"x/{size}.JPG")
         assert recorder.index.entries() == []
         recorder.record(_photo(), "original", "x/IMG_8812.JPG")
         recorder.record(_photo(), "full", "x/IMG_8812 edit.JPG")
         assert [e.variant for e in recorder.index.entries()] == ["original", "full"]
+
+    def test_entries_carry_the_library_asset_id(self, tmp_path):
+        recorder = self._recorder(tmp_path)
+        recorder.record(_photo("IMG_0001.JPG"), "original", "x/IMG_0001.JPG")
+        assert recorder.index.entries()[0].asset_id == "ID-IMG_0001.JPG"
+
+    def test_a_live_photos_own_video_is_indexed_apart_from_photos(self, tmp_path):
+        recorder = self._recorder(tmp_path)
+        recorder.record(_photo("IMG_0001.HEIC"), "original", str(tmp_path / "x" / "IMG_0001.HEIC"))
+        recorder.record(_photo("IMG_0001.HEIC"), "live_video_original", str(tmp_path / "x" / "IMG_0001.MOV"))
+        video = recorder.index.by_second(SECOND, variant="live_video")
+        assert [(e.path, e.kind, e.asset_id) for e in video] == [("x/IMG_0001.MOV", "video", "ID-IMG_0001.HEIC")]
+        assert [e.path for e in recorder.index.by_second(SECOND, variant="original")] == ["x/IMG_0001.HEIC"]
 
     def test_a_pass_without_a_recorder_does_nothing(self, tmp_path):
         photo_index.set_library("PrimarySync")

@@ -31,10 +31,13 @@ if TYPE_CHECKING:
 LOGGER = get_logger()
 
 INDEX_FILENAME = "photo-index.json"
-FORMAT_VERSION = 2
-# The file sizes worth indexing, and the one that is the photo itself.
-INDEXED_VARIANTS = ("original", "full")
+FORMAT_VERSION = 3
+# The file sizes worth indexing, and the one that is the photo itself. A Live Photo's
+# own video is indexed too, under the variant "live_video", so a reconcile can tell that
+# a library copy has a video of its own; photo lookups never return it.
+INDEXED_VARIANTS = ("original", "full", "live_video_original")
 ORIGINAL = "original"
+LIVE_VIDEO = "live_video"
 # Anything this early is a missing date (iCloudPy falls back to the epoch), not a capture time.
 _MIN_CAPTURE_SECOND = 86400
 
@@ -51,7 +54,8 @@ class Entry:
         kind: ``photo`` or ``video``
         fingerprint: Apple's fingerprint of the original, when it has one
         pixels: Width times height of the original, 0 when unknown
-        variant: Which file this is: ``original`` or ``full`` (the edit)
+        variant: Which file this is: ``original``, ``full`` (the edit) or ``live_video`` (a Live Photo's video)
+        asset_id: The library asset's id (its master record name); a Live Photo's video carries its still's
     """
 
     library: str
@@ -62,6 +66,7 @@ class Entry:
     fingerprint: str | None
     pixels: int
     variant: str = ORIGINAL
+    asset_id: str = ""
 
 
 class PhotoIndex:
@@ -85,13 +90,14 @@ class PhotoIndex:
         fingerprint: str | None,
         pixels: int,
         variant: str = ORIGINAL,
+        asset_id: str = "",
     ) -> None:
         """Record one library file. Adding the same library and path again is a no-op."""
         key = (library, path)
         if key in self._seen:
             return
         self._seen.add(key)
-        self._insert(Entry(library, path, int(taken.timestamp()), stem, kind, fingerprint, pixels, variant))
+        self._insert(Entry(library, path, int(taken.timestamp()), stem, kind, fingerprint, pixels, variant, asset_id))
 
     def _insert(self, entry: Entry) -> None:
         """Put an entry into both lookups."""
@@ -198,7 +204,7 @@ class Recorder:
     def record(self, photo, file_size: str, path: str, library: str | None = None) -> None:
         """Record a library file that is on disk and verified.
 
-        Only the original and the edit are indexed. Nothing is recorded for a
+        Only the original, the edit and a Live Photo's video are indexed. Nothing is recorded for a
         photo without a capture time. Never raises: a record the index cannot
         read is simply not matched.
 
@@ -219,9 +225,12 @@ class Recorder:
             fingerprint = (fields.get("resOriginalFingerprint") or {}).get("value")
             stem = os.path.splitext(photo.filename)[0]
             kind = "video" if photo.item_type == "movie" else "photo"
+            variant = LIVE_VIDEO if file_size == "live_video_original" else file_size
+            if variant == LIVE_VIDEO:
+                kind = "video"
             rel = os.path.relpath(path, self.root) if self.root else path
             with self._lock:
-                self.index.add(library, rel, taken, stem, kind, fingerprint, _pixels(photo), file_size)
+                self.index.add(library, rel, taken, stem, kind, fingerprint, _pixels(photo), variant, photo.id)
         except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError):
             LOGGER.debug("Photo index: skipped a photo whose details could not be read.")
 
