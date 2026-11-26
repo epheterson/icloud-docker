@@ -371,6 +371,8 @@ def _build_service(config: dict, service: str, marker_filename: str) -> dict[str
             else []
         ),
         "stats": stats,
+        # Written by the Shared Albums step into the same record, so no extra read.
+        "shared_albums": state.get("shared_albums"),
         "syncing_since_relative": (
             web_signals.format_relative_time(state["running_since"]) if state.get("running_since") else None
         ),

@@ -221,6 +221,20 @@ def record_service_running(service: str, *, running: bool) -> None:
     _save_state(state)
 
 
+@_locked
+def record_shared_albums(*, albums: int, new: int, failed: int) -> None:
+    """Remember the last Shared Albums step, for the dashboard's Photos card.
+
+    Stored inside the photos record, so the dashboard reads it with the rest of
+    that record and nothing extra is read when the page loads.
+    """
+    state = _load_state()
+    entry = state.get("photos", {})
+    entry["shared_albums"] = {"albums": int(albums), "new": int(new), "failed": int(failed), "completed_at": time.time()}
+    state["photos"] = entry
+    _save_state(state)
+
+
 def get_sync_state(service: str) -> dict[str, Any]:
     """Return the persisted last-sync state for ``service``.
 
