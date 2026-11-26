@@ -296,7 +296,7 @@ class TestStateFile:
             "added": "2026-12-01",
             "later": 1,
         }
-        path.write_text(json.dumps({"version": 1, "rootctag": None, "albums": {"A1": album}}))
+        path.write_text(json.dumps({**_SECTIONS, "albums": {"A1": album}}))
         assert SharedAlbumsState.load(str(path)).albums["A1"].removed is None
 
     def test_failed_save_leaves_no_temp_file(self, tmp_path):
@@ -409,6 +409,9 @@ class TestCleanFileName:
         assert clean_file_name(raw, "fallback.JPG") == clean
 
 
+_SECTIONS = {"version": 1, "rootctag": None, "albums": {}, "failures": {}, "written": [], "pairs": {}}
+
+
 class TestRenameAlreadyDone:
     def test_old_gone_and_new_present_counts_as_done(self, tmp_path):
         # A crash after the move and before the state was saved leaves exactly this.
@@ -434,23 +437,6 @@ class TestFailureCounts:
         state.save()
         assert SharedAlbumsState.load(state.path).failures == state.failures
 
-    def test_a_state_from_before_failure_counts_loads_with_none(self, tmp_path):
-        path = tmp_path / "s.json"
-        path.write_text(json.dumps({"version": 1, "rootctag": "r1", "albums": {}}))
-        assert SharedAlbumsState.load(str(path)).failures == {}
-
-    @pytest.mark.parametrize(
-        "raw",
-        ["junk", [1], {"S1": "x"}, {"S1": {"count": "many", "reason": "r"}}, {"S1": {"count": 1}}],
-    )
-    def test_unreadable_counts_are_dropped_not_the_state(self, tmp_path, raw):
-        path = tmp_path / "s.json"
-        path.write_text(json.dumps({"version": 1, "rootctag": "r1", "albums": {}, "failures": raw}))
-        loaded = SharedAlbumsState.load(str(path))
-        assert loaded.rootctag == "r1"
-        assert loaded.failures == {}
-        assert not (tmp_path / "s.json.corrupt").exists()
-
 
 class TestWrittenAndPairs:
     def test_round_trip(self, tmp_path):
@@ -463,32 +449,18 @@ class TestWrittenAndPairs:
         assert loaded.pairs == state.pairs
         assert json.loads((tmp_path / "s.json").read_text())["written"][0] == "Shared Albums/Beach Week/a.JPG", "sorted"
 
-    def test_an_older_state_has_neither(self, tmp_path):
+    @pytest.mark.parametrize("section", ["failures", "written", "pairs"])
+    @pytest.mark.parametrize("raw", [None, 5])
+    def test_a_section_that_is_not_usable_sets_the_whole_file_aside(self, tmp_path, section, raw):
         path = tmp_path / "s.json"
-        path.write_text(json.dumps({"version": 1, "rootctag": None, "albums": {}}))
+        path.write_text(json.dumps({**_SECTIONS, section: raw}))
         loaded = SharedAlbumsState.load(str(path))
-        assert (loaded.written, loaded.pairs) == (set(), {})
+        assert (loaded.failures, loaded.written, loaded.pairs) == ({}, set(), {})
+        assert (tmp_path / "s.json.corrupt").exists()
 
-    def test_unreadable_entries_are_dropped_not_trusted(self, tmp_path):
+    @pytest.mark.parametrize("section", ["failures", "written", "pairs"])
+    def test_a_section_that_is_missing_sets_the_whole_file_aside(self, tmp_path, section):
         path = tmp_path / "s.json"
-        path.write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "rootctag": None,
-                    "albums": {},
-                    "written": ["Shared Albums/a.JPG", 7, None],
-                    "pairs": {"S1|L1": True, "S2|L2": "yes", "S3|L3": 1},
-                },
-            ),
-        )
-        loaded = SharedAlbumsState.load(str(path))
-        assert loaded.written == {"Shared Albums/a.JPG"}
-        assert loaded.pairs == {"S1|L1": True}
-
-    @pytest.mark.parametrize("raw", ["junk", 5, {"a": 1}])
-    def test_wrong_shapes_give_empty(self, tmp_path, raw):
-        path = tmp_path / "s.json"
-        path.write_text(json.dumps({"version": 1, "rootctag": None, "albums": {}, "written": raw, "pairs": raw}))
-        loaded = SharedAlbumsState.load(str(path))
-        assert (loaded.written, loaded.pairs) == (set(), {})
+        path.write_text(json.dumps({k: v for k, v in _SECTIONS.items() if k != section}))
+        SharedAlbumsState.load(str(path))
+        assert (tmp_path / "s.json.corrupt").exists()

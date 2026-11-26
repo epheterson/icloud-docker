@@ -66,7 +66,7 @@ def _shared_albums_line(shared: Any) -> str | None:
     """"Shared Albums: 52 albums, 3 new photos", from the last step's record (None when it never ran)."""
     if not isinstance(shared, dict) or shared.get("albums") is None:
         return None
-    albums, new, failed = int(shared["albums"]), int(shared.get("new") or 0), int(shared.get("failed") or 0)
+    albums, new, failed = shared["albums"], shared["new"], shared["failed"]
     parts = [f"{_count(albums)} album{'' if albums == 1 else 's'}", f"{_count(new)} new photo{'' if new == 1 else 's'}"]
     if failed:
         parts.append(f"{_count(failed)} failed")

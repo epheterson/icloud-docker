@@ -99,7 +99,7 @@ class Plan:
     broken: dict[str, int] = field(default_factory=dict)
 
 
-def _iso(moment: datetime | None) -> str | None:
+def iso(moment: datetime | None) -> str | None:
     """UTC ``YYYY-MM-DDTHH:MM:SSZ`` for a datetime, None for None (naive times are UTC)."""
     if moment is None:
         return None
@@ -114,7 +114,7 @@ def _second(moment: datetime | None) -> int | None:
 
 
 def second_of_iso(text: str | None) -> int | None:
-    """Inverse of ``_iso`` for the ``taken`` of a manifest item."""
+    """Inverse of ``iso`` for the ``taken`` of a manifest item."""
     try:
         return int(datetime.strptime(text, _ISO).replace(tzinfo=UTC).timestamp())  # noqa: DTZ007
     except TypeError, ValueError:
@@ -334,8 +334,8 @@ class Planner:
         stem = os.path.splitext(filename)[0]
         facts = {
             "id": asset.id,
-            "added": _iso(asset.added_date),
-            "taken": _iso(created),
+            "added": iso(asset.added_date),
+            "taken": iso(created),
             "kind": kind,
             "fingerprint": fingerprint,
             "size": size,

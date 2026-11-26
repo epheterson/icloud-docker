@@ -230,7 +230,7 @@ def record_shared_albums(*, albums: int, new: int, failed: int) -> None:
     """
     state = _load_state()
     entry = state.get("photos", {})
-    entry["shared_albums"] = {"albums": int(albums), "new": int(new), "failed": int(failed), "completed_at": time.time()}
+    entry["shared_albums"] = {"albums": albums, "new": new, "failed": failed, "completed_at": time.time()}
     state["photos"] = entry
     _save_state(state)
 

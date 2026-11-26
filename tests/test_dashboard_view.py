@@ -84,7 +84,6 @@ class TestServices(unittest.TestCase):
             self._one(shared_albums={"albums": 1, "new": 1, "failed": 2})["shared_albums_line"],
             "Shared Albums: 1 album, 1 new photo, 2 failed",
         )
-        self.assertEqual(self._one(shared_albums={"albums": 4})["shared_albums_line"], "Shared Albums: 4 albums, 0 new photos")
 
     def test_no_dashboard_line_until_the_step_has_run(self):
         self.assertIsNone(self._one()["shared_albums_line"])

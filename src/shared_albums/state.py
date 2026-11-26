@@ -17,7 +17,7 @@ from typing import Any
 
 from src import get_logger
 from src.shared_albums import atomic_write, set_aside, state_file_path
-from src.shared_albums.manifest import read_manifest
+from src.shared_albums.manifest import manifest_path, read_manifest
 
 LOGGER = get_logger()
 
@@ -105,9 +105,13 @@ class SharedAlbumsState:
                 str(guid): AlbumState(**{k: v for k, v in raw.items() if k in known})
                 for guid, raw in data["albums"].items()
             }
-            return cls(path=path, rootctag=data["rootctag"], albums=albums, failures=_read_failures(data.get("failures")),
-                written=_read_written(data.get("written")),
-                pairs=_read_pairs(data.get("pairs")),
+            return cls(
+                path=path,
+                rootctag=data["rootctag"],
+                albums=albums,
+                failures=dict(data["failures"]),
+                written=set(data["written"]),
+                pairs=dict(data["pairs"]),
             )
         except ValueError, KeyError, TypeError, AttributeError:
             LOGGER.warning("The Shared Albums state file could not be read; starting over and keeping a copy.")
@@ -127,29 +131,6 @@ class SharedAlbumsState:
         }
         text = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
         atomic_write(self.path, text.encode("utf-8"))
-
-
-def _read_failures(raw: Any) -> dict[str, dict[str, Any]]:
-    """The saved failure counts; anything unreadable is dropped (the counts start again) rather than the state."""
-    failures: dict[str, dict[str, Any]] = {}
-    if not isinstance(raw, dict):
-        return failures
-    for asset_id, record in raw.items():
-        try:
-            failures[str(asset_id)] = {"count": int(record["count"]), "reason": str(record["reason"])}
-        except KeyError, TypeError, ValueError:
-            continue
-    return failures
-
-
-def _read_written(raw: Any) -> set[str]:
-    """The saved list of files this feature wrote; unreadable entries are dropped, so they can never be deleted."""
-    return {path for path in raw if isinstance(path, str)} if isinstance(raw, list) else set()
-
-
-def _read_pairs(raw: Any) -> dict[str, bool]:
-    """The saved visual-check results; unreadable ones are dropped and checked again."""
-    return {str(key): value for key, value in raw.items() if isinstance(value, bool)} if isinstance(raw, dict) else {}
 
 
 def recover_albums(root: str | None) -> dict[str, AlbumState]:
@@ -291,7 +272,7 @@ def rename_on_disk(root: str, old: str, new: str) -> bool:
         return True
     pairs = [
         (os.path.join(root, old), os.path.join(root, new), os.path.isdir),
-        (os.path.join(root, f"{old}.json"), os.path.join(root, f"{new}.json"), _is_regular_file),
+        (manifest_path(root, old), manifest_path(root, new), _is_regular_file),
     ]
     targets_exist = any(os.path.lexists(target) for _, target, _ in pairs)
     if targets_exist and not any(is_ours(source) for source, _, is_ours in pairs):

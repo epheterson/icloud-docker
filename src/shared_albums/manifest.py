@@ -10,6 +10,7 @@ when its content changes, so backups do not churn.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Any
 
@@ -67,6 +68,11 @@ class ManifestItem:
     fingerprint: str | None = None
     size: int | None = None
     unavailable: str | None = None
+
+
+def manifest_path(root: str, folder: str) -> str:
+    """Where an album's manifest lives: beside its folder, named after it."""
+    return os.path.join(root, f"{folder}.json")
 
 
 def _item_dict(item: ManifestItem) -> dict[str, Any]:

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from icloudpy.exceptions import ICloudPyServiceNotActivatedException
 
-from src import config_parser, get_logger, recycle_bin
+from src import config_parser, get_logger, recycle_bin, web_signals
 from src.shared_albums import SHARED_ALBUMS_FOLDER, photo_index
 from src.shared_albums import plan as planning
 from src.shared_albums.download import download
@@ -25,6 +25,7 @@ from src.shared_albums.looks_same import check_pairs
 from src.shared_albums.manifest import (
     ManifestItem,
     build_manifest,
+    manifest_path,
     mark_removed,
     read_items,
     rebase_path,
@@ -64,18 +65,6 @@ class SharedAlbumsResult:
     failed: int
 
 
-def _iso(moment: datetime | None) -> str | None:
-    """An album's creation time as stored in state and manifests, or None."""
-    if moment is None:
-        return None
-    return (moment if moment.tzinfo else moment.replace(tzinfo=UTC)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _manifest_path(root: str, folder: str) -> str:
-    """Where an album's manifest lives, beside its folder."""
-    return os.path.join(root, f"{folder}.json")
-
-
 def _repoint_all(root: str, old_folder: str, new_folder: str) -> None:
     """After a folder rename, repoint every manifest that has files in it.
 
@@ -107,7 +96,7 @@ def _register_albums(state: SharedAlbumsState, listing: Listing, root: str, toda
     renamed: set[str] = set()
     for album in listing.seen:
         known = state.albums.get(album.guid)
-        created = _iso(album.created)
+        created = planning.iso(album.created)
         if known is None:
             folder = assign_folder(state, album)
             state.albums[album.guid] = AlbumState(
@@ -142,7 +131,7 @@ def _current_items(state: SharedAlbumsState, root: str) -> dict[str, list[Manife
     """Each known album's manifest items; an album without a usable manifest has none."""
     items: dict[str, list[ManifestItem]] = {}
     for guid, album in state.albums.items():
-        items[guid] = read_items(_manifest_path(root, album.folder)) or []
+        items[guid] = read_items(manifest_path(root, album.folder)) or []
     return items
 
 
@@ -170,7 +159,7 @@ def _force_lost_files(state: SharedAlbumsState, root: str, photos_root: str) -> 
     too, so the manifest is rewritten rather than left absent until the album next changes.
     """
     for album in state.albums.values():
-        items = read_items(_manifest_path(root, album.folder))
+        items = read_items(manifest_path(root, album.folder))
         if items is None:
             album.ctag = None
         elif any(
@@ -268,6 +257,12 @@ def _count_failures(state: SharedAlbumsState, plan: Any, result: Any) -> dict[st
     }
 
 
+def _write_items(state: SharedAlbumsState, guid: str, items: list[ManifestItem], root: str) -> None:
+    """Rewrite an album's manifest with exactly these items (they already include removed ones)."""
+    album = state.albums[guid]
+    write_if_changed(manifest_path(root, album.folder), build_manifest(album, items, _SUBSCRIBERS))
+
+
 def _write_manifest(
     state: SharedAlbumsState,
     guid: str,
@@ -278,8 +273,7 @@ def _write_manifest(
 ) -> None:
     """Write an album's manifest: its current items, then the ones it lost (marked removed)."""
     vanished = mark_removed(old_items, {item.id for item in items}, today)
-    album = state.albums[guid]
-    write_if_changed(_manifest_path(root, album.folder), build_manifest(album, [*items, *vanished], _SUBSCRIBERS))
+    _write_items(state, guid, [*items, *vanished], root)
 
 
 def _backed_up_libraries(filters: dict, api: Any) -> set[str] | None:
@@ -306,12 +300,6 @@ def _is_safe_to_remove(config: dict, api: Any, index: photo_index.PhotoIndex | N
         return False
     libraries = _backed_up_libraries(filters, api)
     return bool(libraries) and index.complete_for(libraries)
-
-
-def _write_items(state: SharedAlbumsState, guid: str, items: list[ManifestItem], root: str) -> None:
-    """Rewrite an album's manifest with exactly these items (they already include removed ones)."""
-    album = state.albums[guid]
-    write_if_changed(_manifest_path(root, album.folder), build_manifest(album, items, _SUBSCRIBERS))
 
 
 def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbumsResult | None:
@@ -425,7 +413,7 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
         new=run.new,
         failed=len(listing.failed) + run.retrying + run.broken,
     )
-    _publish(outcome)
+    web_signals.record_shared_albums(albums=outcome.albums, new=outcome.new, failed=outcome.failed)
     return outcome
 
 
@@ -441,13 +429,3 @@ class _Run:
     new: int = 0
     retrying: int = 0
     broken: int = 0
-
-
-def _publish(outcome: SharedAlbumsResult) -> None:
-    """Tell the dashboard, best effort: a dashboard write must never affect the backup."""
-    try:
-        from src import web_signals
-
-        web_signals.record_shared_albums(albums=outcome.albums, new=outcome.new, failed=outcome.failed)
-    except Exception as e:  # noqa: BLE001 - reporting must not break syncing
-        LOGGER.debug(f"web_signals: record_shared_albums raised: {e!s}")

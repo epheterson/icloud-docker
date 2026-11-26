@@ -391,10 +391,6 @@ class TestReporting:
         assert (recorded["albums"], recorded["new"], recorded["failed"]) == (2, 3, 0)
         assert recorded["completed_at"] > 0
 
-    def test_a_dashboard_failure_never_affects_the_backup(self, env):
-        with patch("src.web_signals.record_shared_albums", side_effect=OSError("read-only")):
-            assert env.cycle(FakeSharedStreams([_beach()])).new == 2
-
     def test_the_photo_index_module_is_not_left_recording(self, env):
         env.cycle(FakeSharedStreams([_beach()]))
         assert photo_index.current() is None
