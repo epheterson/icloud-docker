@@ -448,6 +448,29 @@ class TestEdges:
         step._repoint_all(str(tmp_path / "missing"), "Beach Week", "Beach Week 2025")  # noqa: SLF001
 
 
+class TestRenameKeepsOwnership:
+    def test_written_paths_follow_a_renamed_folder(self, env):
+        beach = _beach()
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        beach.name = "Beach Week 2025"
+        env.cycle(service)
+        assert env.state().written == {
+            "Shared Albums/Beach Week 2025/IMG_8812.JPG",
+            "Shared Albums/Beach Week 2025/IMG_8813.JPG",
+        }
+
+    def test_the_new_paths_are_saved_with_the_move_itself(self, env):
+        beach = _beach()
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        beach.name = "Beach Week 2025"
+        beach.ctag = "t2"
+        with patch("src.shared_albums.step.download", side_effect=RuntimeError("crash")), pytest.raises(RuntimeError):
+            env.cycle(service)
+        assert all(path.startswith("Shared Albums/Beach Week 2025/") for path in env.state().written)
+
+
 class TestRenameCrashWindow:
     def test_state_is_saved_as_soon_as_the_folder_moves(self, env):
         beach = _beach()

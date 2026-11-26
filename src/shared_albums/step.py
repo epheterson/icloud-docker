@@ -27,6 +27,7 @@ from src.shared_albums.manifest import (
     build_manifest,
     mark_removed,
     read_items,
+    rebase_path,
     repoint_manifest,
     write_if_changed,
 )
@@ -126,6 +127,9 @@ def _register_albums(state: SharedAlbumsState, listing: Listing, root: str, toda
             known.name = album.name
             if folder != known.folder and rename_on_disk(root, known.folder, folder):
                 _repoint_all(root, known.folder, folder)
+                old_prefix, new_prefix = f"{SHARED_ALBUMS_FOLDER}/{known.folder}", f"{SHARED_ALBUMS_FOLDER}/{folder}"
+                # The files this feature wrote moved with the folder, and stay ours to replace.
+                state.written = {rebase_path(path, old_prefix, new_prefix) for path in state.written}
                 known.folder = folder
                 # Saved now: the folder has moved, and a crash before the end of the
                 # cycle must not leave the state naming a folder that no longer exists.
