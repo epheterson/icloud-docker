@@ -108,7 +108,7 @@ def _second(moment: datetime | None) -> int | None:
     return int((moment if moment.tzinfo else moment.replace(tzinfo=UTC)).timestamp())
 
 
-def _second_of_iso(text: str | None) -> int | None:
+def second_of_iso(text: str | None) -> int | None:
     """Inverse of ``_iso`` for the ``taken`` of a manifest item."""
     try:
         return int(datetime.strptime(text, _ISO).replace(tzinfo=UTC).timestamp())  # noqa: DTZ007
@@ -168,7 +168,7 @@ def known_from_items(items: Iterable[ManifestItem]) -> dict[str, str]:
     for item in items:
         if item.file and item.file.startswith(prefix) and not item.in_library:
             stem = os.path.splitext(os.path.basename(item.file))[0]
-            register(known, item.fingerprint, _second_of_iso(item.taken), item.size, stem, item.file, item.live_video)
+            register(known, item.fingerprint, second_of_iso(item.taken), item.size, stem, item.file, item.live_video)
     return known
 
 

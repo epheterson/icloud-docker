@@ -701,3 +701,131 @@ class TestWhatWeWrote:
         album.assets_list[1].body = boom
         env.cycle(FakeSharedStreams([album]))
         assert env.state().written == {"Shared Albums/Beach Week/IMG_8812.JPG"}
+
+
+class TestOneCopyAcrossCycles:
+    """Library copy appears, is deleted, appears again; the album copy follows without ever fighting."""
+
+    LIBRARY = "Sam/2025/IMG_8812.HEIC"
+
+    @pytest.fixture
+    def config(self, env):
+        return {
+            "photos": {
+                "destination": env.photos,
+                "shared_albums": True,
+                "filters": {"libraries": ["PrimarySync"]},
+            },
+        }
+
+    def _library(self, env, present):
+        """The state of the library after a photo pass: the file, and an index that says so."""
+        path = env.path(*self.LIBRARY.split("/"))
+        if present:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(b"full size original")
+        elif os.path.exists(path):
+            os.remove(path)
+        index = PhotoIndex(env.index_path)
+        if present:
+            index.add("PrimarySync", self.LIBRARY, TAKEN, "IMG_8812", "photo", "library-fp", 12_000_000, asset_id="L1")
+        index.mark_complete({"PrimarySync"})
+        index.save()
+
+    def _album(self):
+        return FakeSharedAlbum("A1", "Beach Week", assets=[FakeAsset("S1")])
+
+    def test_the_album_copy_follows_the_library_copy(self, env, config):
+        album = self._album()
+        service = FakeSharedStreams([album])
+        album_file = env.path("Shared Albums", "Beach Week", "IMG_8812.JPG")
+
+        self._library(env, present=False)
+        assert env.cycle(service, config).new == 1
+        assert os.path.exists(album_file), "no library copy yet, so the album copy is kept"
+
+        self._library(env, present=True)  # saved to the library; the next photo pass indexed it
+        result = env.cycle(service, config)
+        assert result.new == 0
+        assert not os.path.exists(album_file), "the library original replaces the album copy"
+        item = env.manifest("Beach Week")["items"][0]
+        assert (item["file"], item["in_library"], item["match"]) == (self.LIBRARY, True, "time and name")
+        assert album_file.replace(env.photos + "/", "") not in env.state().written
+
+        self._library(env, present=False)  # deleted from the library
+        result = env.cycle(service, config)
+        assert result.new == 1, "restored, not left with no copy"
+        assert os.path.exists(album_file)
+        item = env.manifest("Beach Week")["items"][0]
+        assert item["file"] == "Shared Albums/Beach Week/IMG_8812.JPG"
+        assert "in_library" not in item
+
+        self._library(env, present=True)  # and back again
+        env.cycle(service, config)
+        assert not os.path.exists(album_file)
+        assert env.manifest("Beach Week")["items"][0]["file"] == self.LIBRARY
+
+    def test_a_file_restored_this_cycle_is_not_removed_this_cycle(self, env, config):
+        album = self._album()
+        service = FakeSharedStreams([album])
+        album_file = env.path("Shared Albums", "Beach Week", "IMG_8812.JPG")
+        self._library(env, present=False)
+        env.cycle(service, config)
+        self._library(env, present=True)
+        env.cycle(service, config)
+        # The library file is deleted but the index still lists it (a stale index): no match, no delete.
+        os.remove(env.path(*self.LIBRARY.split("/")))
+        env.cycle(service, config)
+        assert os.path.exists(album_file)
+
+    def test_nothing_is_removed_when_the_index_does_not_cover_every_library(self, env, config):
+        album = self._album()
+        service = FakeSharedStreams([album])
+        album_file = env.path("Shared Albums", "Beach Week", "IMG_8812.JPG")
+        self._library(env, present=False)
+        env.cycle(service, config)
+        self._library(env, present=True)
+        index = PhotoIndex.load(env.index_path)
+        index.mark_complete(set())  # the last photo pass did not finish the library
+        index.save()
+        env.cycle(service, config)
+        assert os.path.exists(album_file)
+
+    def test_with_no_filters_every_listed_library_must_be_complete(self, env):
+        album = self._album()
+        service = FakeSharedStreams([album])
+        album_file = env.path("Shared Albums", "Beach Week", "IMG_8812.JPG")
+        self._library(env, present=False)
+        env.cycle(service)
+        self._library(env, present=True)
+        api = SimpleNamespace(
+            shared_albums=service, photos=SimpleNamespace(libraries={"PrimarySync": 1, "SharedSync-1": 2}),
+        )
+        with (
+            patch("src.shared_albums.state.state_file_path", return_value=env.state_path),
+            patch("src.shared_albums.photo_index.default_path", return_value=env.index_path),
+        ):
+            sync_shared_albums(env.config, api, env.photos)
+        assert os.path.exists(album_file), "SharedSync-1 was not covered by the index"
+        api.photos.libraries = {"PrimarySync": 1}
+        with (
+            patch("src.shared_albums.state.state_file_path", return_value=env.state_path),
+            patch("src.shared_albums.photo_index.default_path", return_value=env.index_path),
+        ):
+            sync_shared_albums(env.config, api, env.photos)
+        assert not os.path.exists(album_file)
+
+    def test_a_removal_uses_the_recycle_bin_when_it_is_configured(self, env, tmp_path):
+        config = {
+            "app": {"root": str(tmp_path / "app"), "recycle_bin": {"enabled": True}},
+            "photos": {"destination": env.photos, "shared_albums": True, "filters": {"libraries": ["PrimarySync"]}},
+        }
+        album = self._album()
+        service = FakeSharedStreams([album])
+        self._library(env, present=False)
+        env.cycle(service, config)
+        self._library(env, present=True)
+        env.cycle(service, config)
+        assert not os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_8812.JPG"))
+        assert list((tmp_path / "app").rglob("IMG_8812.JPG"))

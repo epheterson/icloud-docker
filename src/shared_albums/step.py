@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from src import config_parser, get_logger
+from src import config_parser, get_logger, recycle_bin
 from src.shared_albums import SHARED_ALBUMS_FOLDER, photo_index
 from src.shared_albums import plan as planning
 from src.shared_albums.download import download
@@ -27,6 +27,7 @@ from src.shared_albums.manifest import (
     repoint_manifest,
     write_if_changed,
 )
+from src.shared_albums.reconcile import reconcile
 from src.shared_albums.state import AlbumState, SharedAlbumsState, assign_folder, rename_on_disk
 
 if TYPE_CHECKING:
@@ -265,6 +266,36 @@ def _write_manifest(
     write_if_changed(_manifest_path(root, album.folder), build_manifest(album, [*items, *vanished], _SUBSCRIBERS))
 
 
+def _backed_up_libraries(config: dict, api: Any) -> set[str] | None:
+    """The libraries the photo pass backs up, or None when they cannot be listed."""
+    configured = config_parser.get_photos_filters(config=config)["libraries"]
+    if configured is not None:
+        return set(configured)
+    try:
+        return set(api.photos.libraries)
+    except Exception:  # noqa: BLE001 - not knowing which libraries are backed up means nothing is safe to remove
+        return None
+
+
+def _is_safe_to_remove(config: dict, api: Any, index: photo_index.PhotoIndex | None) -> bool:
+    """Whether the index vouches for every backed-up library, so a missing library copy means something.
+
+    The index is written by the photo pass that has just run, and marks a library complete only
+    if it did not fail, was not still being indexed, had no failed download and was not narrowed
+    by album, extension or size filters.
+    """
+    if index is None:
+        return False
+    libraries = _backed_up_libraries(config, api)
+    return bool(libraries) and index.complete_for(libraries)
+
+
+def _write_items(state: SharedAlbumsState, guid: str, items: list[ManifestItem], root: str) -> None:
+    """Rewrite an album's manifest with exactly these items (they already include removed ones)."""
+    album = state.albums[guid]
+    write_if_changed(_manifest_path(root, album.folder), build_manifest(album, items, _SUBSCRIBERS))
+
+
 def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbumsResult | None:
     """Back up the household's Shared Albums.
 
@@ -333,6 +364,20 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
         # Apple dropped the album. Its folder and manifest stay, with all three dates.
         state.albums[guid].removed = today
         _write_manifest(state, guid, [], old_items[guid], root, today)
+
+    # One copy, always: where a library now holds a photo, its original replaces the album copy.
+    # Last, and never for a file downloaded this cycle.
+    replaced, reconciled = reconcile(
+        state,
+        _current_items(state, root),
+        index,
+        photos_root,
+        recycle_bin.from_config(config, "photos"),
+        _is_safe_to_remove(config, api, index),
+        just_written,
+    )
+    for guid in replaced.changed:
+        _write_items(state, guid, reconciled[guid], root)
 
     retrying = [item for item in result.failed if item.rel_path not in unavailable]
     nothing_failed = not listing.failed and not retrying
