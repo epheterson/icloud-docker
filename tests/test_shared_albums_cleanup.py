@@ -29,7 +29,10 @@ class TestRemoveObsoleteExcludeDirs:
         _write(str(tmp_path / "Shared Albums" / "Beach Week" / "IMG_1.JPG"))
         _write(str(tmp_path / "Shared Albums" / "Beach Week.json"))
         removed = remove_obsolete_files(
-            str(tmp_path), set(), limit_percent=0, exclude_dirs={str(tmp_path / "Shared Albums")},
+            str(tmp_path),
+            set(),
+            limit_percent=0,
+            exclude_dirs={str(tmp_path / "Shared Albums")},
         )
         assert removed == {str(tmp_path / "stale.jpg")}
         assert (tmp_path / "Shared Albums" / "Beach Week" / "IMG_1.JPG").exists()
@@ -38,7 +41,10 @@ class TestRemoveObsoleteExcludeDirs:
     def test_a_folder_that_only_starts_with_the_same_name_is_not_excluded(self, tmp_path):
         _write(str(tmp_path / "Shared Albums 2" / "old.jpg"))
         removed = remove_obsolete_files(
-            str(tmp_path), set(), limit_percent=0, exclude_dirs={str(tmp_path / "Shared Albums")},
+            str(tmp_path),
+            set(),
+            limit_percent=0,
+            exclude_dirs={str(tmp_path / "Shared Albums")},
         )
         assert removed == {str(tmp_path / "Shared Albums 2" / "old.jpg")}
 
@@ -92,3 +98,25 @@ def test_a_photo_pass_with_cleanup_leaves_shared_albums_alone(tmp_path, layout):
     assert not os.path.exists(os.path.join(library_dir, "stale.jpg")), "cleanup ran"
     assert os.path.exists(album_file)
     assert os.path.exists(manifest)
+
+
+class TestSymlinkedPhotosRoot:
+    def _layout(self, tmp_path):
+        real = tmp_path / "real" / "photos"
+        _write(str(real / "stale.jpg"))
+        _write(str(real / "Shared Albums" / "Beach Week" / "IMG_1.JPG"))
+        link = tmp_path / "link"
+        link.symlink_to(tmp_path / "real")
+        return real, link / "photos"
+
+    def test_folder_excluded_by_its_real_path_is_protected_when_cleaning_through_a_link(self, tmp_path):
+        real, through_link = self._layout(tmp_path)
+        remove_obsolete_files(str(through_link), set(), limit_percent=0, exclude_dirs={str(real / "Shared Albums")})
+        assert (real / "Shared Albums" / "Beach Week" / "IMG_1.JPG").exists()
+        assert not (real / "stale.jpg").exists(), "cleanup still ran"
+
+    def test_folder_excluded_through_a_link_is_protected_when_cleaning_the_real_path(self, tmp_path):
+        real, through_link = self._layout(tmp_path)
+        remove_obsolete_files(str(real), set(), limit_percent=0, exclude_dirs={str(through_link / "Shared Albums")})
+        assert (real / "Shared Albums" / "Beach Week" / "IMG_1.JPG").exists()
+        assert not (real / "stale.jpg").exists()
