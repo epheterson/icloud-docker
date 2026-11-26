@@ -17,7 +17,13 @@ def _state(**folders):
     state = SharedAlbumsState(path="unused")
     for guid, folder in folders.items():
         state.albums[guid] = AlbumState(
-            guid=guid, name=folder, folder=folder, ctag="t1", owner=None, created=None, added="2026-12-01",
+            guid=guid,
+            name=folder,
+            folder=folder,
+            ctag="t1",
+            owner=None,
+            created=None,
+            added="2026-12-01",
         )
     return state
 
@@ -79,7 +85,12 @@ class TestAcrossAlbums:
     def test_a_photo_an_earlier_cycle_downloaded_is_not_fetched_again(self):
         existing = {}
         register(
-            existing, "fp-beach-1", int(TAKEN.timestamp()), 1000, "IMG_8812", "Shared Albums/Beach Week/IMG_8812.JPG",
+            existing,
+            "fp-beach-1",
+            int(TAKEN.timestamp()),
+            1000,
+            "IMG_8812",
+            "Shared Albums/Beach Week/IMG_8812.JPG",
         )
         result = _run({"A2": [FakeAsset("S1")]}, existing=existing)
         assert result.downloads == []
@@ -140,7 +151,8 @@ class TestAgainstTheLibrary:
 
     def test_no_index_downloads_everything(self):
         result = _run(
-            {"A1": [FakeAsset("S1"), FakeAsset("S2", fingerprint="b", size=5, filename="IMG_2.JPG")]}, index=None,
+            {"A1": [FakeAsset("S1"), FakeAsset("S2", fingerprint="b", size=5, filename="IMG_2.JPG")]},
+            index=None,
         )
         assert len(result.downloads) == 2
         assert result.unsure == []
@@ -212,7 +224,11 @@ class TestFiles:
         live = {"size": 500, "type": "public.mpeg-4"}
         a = FakeAsset("S1", fingerprint="a", live_video=live)
         b = FakeAsset(
-            "S2", fingerprint="b", created=TAKEN + timedelta(days=1), size=7, live_video={"size": 5, "type": None},
+            "S2",
+            fingerprint="b",
+            created=TAKEN + timedelta(days=1),
+            size=7,
+            live_video={"size": 5, "type": None},
         )
         result = _run({"A1": [a, b]})
         assert [os.path.basename(d.rel_path) for d in result.downloads] == [
@@ -238,10 +254,20 @@ class TestFiles:
     def test_albums_keep_position_order(self):
         late = FakeAsset("S1", position=5, fingerprint="a", filename="a.JPG", size=1)
         early = FakeAsset(
-            "S2", position=1, fingerprint="b", filename="b.JPG", size=2, created=TAKEN + timedelta(days=1),
+            "S2",
+            position=1,
+            fingerprint="b",
+            filename="b.JPG",
+            size=2,
+            created=TAKEN + timedelta(days=1),
         )
         unplaced = FakeAsset(
-            "S3", position=None, fingerprint="c", filename="c.JPG", size=3, created=TAKEN + timedelta(days=2),
+            "S3",
+            position=None,
+            fingerprint="c",
+            filename="c.JPG",
+            size=3,
+            created=TAKEN + timedelta(days=2),
         )
         result = _run({"A1": [unplaced, late, early]})
         assert [i.id for i in result.items["A1"]] == ["S2", "S1", "S3"]
@@ -249,10 +275,19 @@ class TestFiles:
     def test_nameless_and_unsafe_file_names(self):
         nameless = FakeAsset("S1", filename=None, fingerprint="a")
         unsafe = FakeAsset(
-            "S2", filename="../../etc/pass:wd?.JPG", fingerprint="b", size=3, created=TAKEN + timedelta(days=1),
+            "S2",
+            filename="../../etc/pass:wd?.JPG",
+            fingerprint="b",
+            size=3,
+            created=TAKEN + timedelta(days=1),
         )
         movie = FakeAsset(
-            "S3", filename=None, fingerprint="c", size=4, item_type="movie", created=TAKEN + timedelta(days=2),
+            "S3",
+            filename=None,
+            fingerprint="c",
+            size=4,
+            item_type="movie",
+            created=TAKEN + timedelta(days=2),
         )
         names = [os.path.basename(d.rel_path) for d in _run({"A1": [nameless, unsafe, movie]}).downloads]
         assert names[0].startswith("Untitled-") and names[0].endswith(".JPG")
@@ -342,3 +377,56 @@ class TestKnownFromItems:
 def test_plan_uses_each_albums_folder(name):
     state = _state(A1=name)
     assert _run({"A1": [FakeAsset("S1")]}, state=state).downloads[0].rel_path == f"Shared Albums/{name}/IMG_8812.JPG"
+
+
+LIVE = {"size": 500, "type": "com.apple.quicktime-movie"}
+
+
+class TestLivePhotosAcrossAlbumsAndCycles:
+    def test_a_second_album_pointing_at_a_live_photo_carries_its_video(self):
+        result = _run({"A1": [FakeAsset("S1", live_video=LIVE)], "A2": [FakeAsset("S9", live_video=LIVE)]})
+        assert [d.version for d in result.downloads] == ["original", "live_video"], "fetched once"
+        assert result.items["A2"][0].file == "Shared Albums/Beach Week/IMG_8812.JPG"
+        assert result.items["A2"][0].live_video == "Shared Albums/Beach Week/IMG_8812.MOV"
+
+    def test_a_relisted_album_keeps_the_video_of_a_photo_it_already_has(self):
+        items = [
+            ManifestItem(
+                id="S1",
+                file="Shared Albums/Beach Week/IMG_8812.JPG",
+                live_video="Shared Albums/Beach Week/IMG_8812.MOV",
+                taken="2025-07-04T13:22:10Z",
+                fingerprint="fp-beach-1",
+                size=1000,
+            ),
+        ]
+        result = _run({"A1": [FakeAsset("S1", live_video=LIVE)]}, existing=known_from_items(items))
+        assert result.downloads == []
+        assert result.items["A1"][0].live_video == "Shared Albums/Beach Week/IMG_8812.MOV"
+
+    def test_a_still_whose_video_is_missing_gets_the_video_fetched_again(self):
+        items = [
+            ManifestItem(
+                id="S1",
+                file="Shared Albums/Beach Week/IMG_8812.JPG",
+                taken="2025-07-04T13:22:10Z",
+                fingerprint="fp-beach-1",
+                size=1000,
+            ),
+        ]
+        result = _run({"A1": [FakeAsset("S1", live_video=LIVE)]}, existing=known_from_items(items))
+        assert [(d.rel_path, d.version) for d in result.downloads] == [
+            ("Shared Albums/Beach Week/IMG_8812.MOV", "live_video"),
+        ]
+        assert result.items["A1"][0].live_video == "Shared Albums/Beach Week/IMG_8812.MOV"
+
+    def test_a_plain_photo_has_no_video(self):
+        items = [ManifestItem(id="S1", file="Shared Albums/Beach Week/a.JPG", fingerprint="fp-beach-1")]
+        result = _run({"A1": [FakeAsset("S1")]}, existing=known_from_items(items))
+        assert result.items["A1"][0].live_video is None
+
+    def test_known_from_items_registers_the_video(self):
+        known = known_from_items(
+            [ManifestItem(id="S1", file="Shared Albums/A/a.JPG", live_video="Shared Albums/A/a.MOV", fingerprint="fp")],
+        )
+        assert known["lv:Shared Albums/A/a.JPG"] == "Shared Albums/A/a.MOV"

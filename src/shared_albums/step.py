@@ -138,8 +138,19 @@ def _current_items(state: SharedAlbumsState, root: str) -> dict[str, list[Manife
 
 
 def _files_that_exist(items: Iterable[ManifestItem], photos_root: str) -> list[ManifestItem]:
-    """Only items whose album-folder file is really on disk, so a deleted file is fetched again."""
-    return [item for item in items if item.file and os.path.isfile(os.path.join(photos_root, item.file))]
+    """The items whose file is really on disk, so the plan does not trust a file that is gone.
+
+    An item whose Live Photo video is missing keeps its still and loses only the video,
+    which the plan then fetches again.
+    """
+    found = []
+    for item in items:
+        if not (item.file and os.path.isfile(os.path.join(photos_root, item.file))):
+            continue
+        if item.live_video and not os.path.isfile(os.path.join(photos_root, item.live_video)):
+            item = replace(item, live_video=None)  # noqa: PLW2901
+        found.append(item)
+    return found
 
 
 def _apply_failures(items: list[ManifestItem], failed_paths: set[str]) -> tuple[list[ManifestItem], bool]:

@@ -468,3 +468,34 @@ class TestRenameCrashWindow:
         env.cycle(service)
         assert env.state().albums["A1"].folder == "Beach Week 2025"
         assert env.manifest("Beach Week 2025")["items"][0]["file"] == "Shared Albums/Beach Week 2025/IMG_8812.JPG"
+
+
+class TestLivePhotosKeepTheirVideo:
+    LIVE = {"size": 40, "type": "com.apple.quicktime-movie"}
+
+    def test_a_relist_keeps_live_video_and_another_album_carries_it(self, env):
+        beach = FakeSharedAlbum("A1", "Beach Week", assets=[FakeAsset("S1", live_video=self.LIVE)])
+        hike = FakeSharedAlbum("A2", "Hike", ctag="t5", assets=[FakeAsset("S9", live_video=self.LIVE)])
+        service = FakeSharedStreams([beach, hike])
+        env.cycle(service)
+        video = "Shared Albums/Beach Week/IMG_8812.MOV"
+        assert env.manifest("Beach Week")["items"][0]["live_video"] == video
+        assert env.manifest("Hike")["items"][0]["live_video"] == video
+
+        beach.ctag = "t2"
+        hike.ctag = "t6"
+        result = env.cycle(service)
+
+        assert result.new == 0
+        assert env.manifest("Beach Week")["items"][0]["live_video"] == video
+        assert env.manifest("Hike")["items"][0]["live_video"] == video
+
+    def test_a_deleted_video_is_fetched_again_and_the_still_is_kept(self, env):
+        beach = FakeSharedAlbum("A1", "Beach Week", assets=[FakeAsset("S1", live_video=self.LIVE)])
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        os.remove(env.path("Shared Albums", "Beach Week", "IMG_8812.MOV"))
+        beach.ctag = "t2"
+        env.cycle(service)
+        assert os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_8812.MOV"))
+        assert env.manifest("Beach Week")["items"][0]["live_video"] == "Shared Albums/Beach Week/IMG_8812.MOV"

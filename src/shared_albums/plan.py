@@ -51,6 +51,7 @@ MATCH_BY_FINGERPRINT = True
 
 # A time zone can shift a capture time by whole hours; look this far either way.
 _MAX_HOUR_SHIFT = 14
+_LIVE_PREFIX = "lv:"
 _ISO = "%Y-%m-%dT%H:%M:%SZ"
 _VIDEO_EXTENSIONS = {"com.apple.quicktime-movie": ".MOV", "public.mpeg-4": ".MP4"}
 
@@ -134,12 +135,24 @@ def _name_key(second: int | None, stem: str) -> str | None:
 
 
 def register(
-    known: dict[str, str], fingerprint: str | None, second: int | None, size: int | None, stem: str, path: str,
+    known: dict[str, str],
+    fingerprint: str | None,
+    second: int | None,
+    size: int | None,
+    stem: str,
+    path: str,
+    live_video: str | None = None,
 ) -> None:
-    """Record that ``path`` holds this photo, so another album's copy can point at it."""
+    """Record that ``path`` holds this photo, so another album's copy can point at it.
+
+    A Live Photo's video is remembered under ``lv:<path>``, so a copy that points at the still
+    can point at the video too.
+    """
     for key in [*photo_keys(fingerprint, second, size), _name_key(second, stem)]:
         if key:
             known.setdefault(key, path)
+    if live_video:
+        known.setdefault(f"{_LIVE_PREFIX}{path}", live_video)
 
 
 def known_from_items(items: Iterable[ManifestItem]) -> dict[str, str]:
@@ -153,7 +166,7 @@ def known_from_items(items: Iterable[ManifestItem]) -> dict[str, str]:
     for item in items:
         if item.file and item.file.startswith(prefix) and not item.in_library:
             stem = os.path.splitext(os.path.basename(item.file))[0]
-            register(known, item.fingerprint, _second_of_iso(item.taken), item.size, stem, item.file)
+            register(known, item.fingerprint, _second_of_iso(item.taken), item.size, stem, item.file, item.live_video)
     return known
 
 
@@ -259,6 +272,21 @@ class _Planner:
         """The extension of a Live Photo's video, from its type; ``.MOV`` when unsure."""
         return _VIDEO_EXTENSIONS.get(live.get("type"), ".MOV")
 
+    def _queue_video(self, asset: Any, folder: str, still_rel: str) -> str:
+        """Claim a path for a Live Photo's video, named after its still, and queue the download.
+
+        Returns:
+            The video's path relative to the photos destination
+        """
+        live = asset.live_video
+        video_name = f"{os.path.splitext(os.path.basename(still_rel))[0]}{self._live_extension(live)}"
+        live_rel, adopted = self._claim(folder, video_name, live.get("size"))
+        if not adopted:
+            self.plan.downloads.append(
+                Download(asset, live_rel, "live_video", asset.created or asset.added_date, live.get("size")),
+            )
+        return live_rel
+
     # -- one asset
 
     def asset(self, album_folder: str, asset: Any) -> ManifestItem:
@@ -282,7 +310,13 @@ class _Planner:
 
         for key in photo_keys(fingerprint, second, size):
             if key in self.known:
-                return ManifestItem(file=self.known[key], **facts)
+                still = self.known[key]
+                live_rel = self.known.get(f"{_LIVE_PREFIX}{still}")
+                if live_rel is None and asset.live_video:
+                    # The still is here but its video is not (never fetched, or deleted).
+                    live_rel = self._queue_video(asset, os.path.dirname(still), still)
+                    self.known[f"{_LIVE_PREFIX}{still}"] = live_rel
+                return ManifestItem(file=still, live_video=live_rel, **facts)
 
         library = self._library_match(fingerprint, second, stem, kind)
         if library is not None:
@@ -298,16 +332,8 @@ class _Planner:
         rel, adopted = self._claim(folder, filename, size)
         if not adopted:
             self.plan.downloads.append(Download(asset, rel, "original", asset.created or asset.added_date, size))
-        live_rel = None
-        live = asset.live_video
-        if live:
-            video_name = f"{os.path.splitext(os.path.basename(rel))[0]}{self._live_extension(live)}"
-            live_rel, video_adopted = self._claim(folder, video_name, live.get("size"))
-            if not video_adopted:
-                self.plan.downloads.append(
-                    Download(asset, live_rel, "live_video", asset.created or asset.added_date, live.get("size")),
-                )
-        register(self.known, fingerprint, second, size, stem, rel)
+        live_rel = self._queue_video(asset, folder, rel) if asset.live_video else None
+        register(self.known, fingerprint, second, size, stem, rel, live_rel)
         return ManifestItem(
             file=rel,
             live_video=live_rel,
