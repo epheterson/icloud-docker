@@ -444,3 +444,27 @@ class TestEdges:
 
     def test_repointing_with_no_manifest_folder_is_a_no_op(self, tmp_path):
         step._repoint_all(str(tmp_path / "missing"), "Beach Week", "Beach Week 2025")  # noqa: SLF001
+
+
+class TestRenameCrashWindow:
+    def test_state_is_saved_as_soon_as_the_folder_moves(self, env):
+        beach = _beach()
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        beach.name = "Beach Week 2025"
+        with patch("src.shared_albums.step.download", side_effect=RuntimeError("crash")), pytest.raises(RuntimeError):
+            env.cycle(service)
+        assert os.path.isdir(env.path("Shared Albums", "Beach Week 2025"))
+        assert env.state().albums["A1"].folder == "Beach Week 2025"
+
+    def test_a_move_whose_state_was_never_saved_is_picked_up_next_cycle(self, env):
+        beach = _beach()
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        # The crash: folder and manifest moved, state still says the old name.
+        os.rename(env.path("Shared Albums", "Beach Week"), env.path("Shared Albums", "Beach Week 2025"))
+        os.rename(os.path.join(env.root, "Beach Week.json"), os.path.join(env.root, "Beach Week 2025.json"))
+        beach.name = "Beach Week 2025"
+        env.cycle(service)
+        assert env.state().albums["A1"].folder == "Beach Week 2025"
+        assert env.manifest("Beach Week 2025")["items"][0]["file"] == "Shared Albums/Beach Week 2025/IMG_8812.JPG"

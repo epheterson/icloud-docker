@@ -99,7 +99,9 @@ class TestAssignFolder:
 
     def test_numbered_candidates_also_avoid_manifest_names(self):
         state = _state(
-            _known("A1", "Foo", "Foo"), _known("A2", "Foo", "Foo (Sam)"), _known("A3", "x", "Foo (Sam) (2).json"),
+            _known("A1", "Foo", "Foo"),
+            _known("A2", "Foo", "Foo (Sam)"),
+            _known("A3", "x", "Foo (Sam) (2).json"),
         )
         assert assign_folder(state, _album("A4", "Foo", owner="Sam")) == "Foo (Sam) (3)"
 
@@ -397,3 +399,21 @@ class TestCleanFileName:
     )
     def test_names_are_made_safe(self, raw, clean):
         assert clean_file_name(raw, "fallback.JPG") == clean
+
+
+class TestRenameAlreadyDone:
+    def test_old_gone_and_new_present_counts_as_done(self, tmp_path):
+        # A crash after the move and before the state was saved leaves exactly this.
+        (tmp_path / "New").mkdir()
+        (tmp_path / "New.json").write_text("{}")
+        assert rename_on_disk(str(tmp_path), "Old", "New") is True
+        assert (tmp_path / "New").is_dir()
+
+    def test_only_the_manifest_moved_counts_as_done(self, tmp_path):
+        (tmp_path / "New.json").write_text("{}")
+        assert rename_on_disk(str(tmp_path), "Old", "New") is True
+
+    def test_old_still_there_beside_a_present_target_is_still_refused(self, tmp_path):
+        (tmp_path / "Old").mkdir()
+        (tmp_path / "New").mkdir()
+        assert rename_on_disk(str(tmp_path), "Old", "New") is False

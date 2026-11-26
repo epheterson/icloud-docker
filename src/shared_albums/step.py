@@ -118,10 +118,13 @@ def _register_albums(state: SharedAlbumsState, listing: Listing, root: str, toda
             known.removed = None
         if album.name and album.name != known.name:
             folder = assign_folder(state, album)
+            known.name = album.name
             if folder != known.folder and rename_on_disk(root, known.folder, folder):
                 _repoint_all(root, known.folder, folder)
                 known.folder = folder
-            known.name = album.name
+                # Saved now: the folder has moved, and a crash before the end of the
+                # cycle must not leave the state naming a folder that no longer exists.
+                state.save()
             renamed.add(album.guid)
     return renamed
 

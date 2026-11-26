@@ -245,10 +245,13 @@ def rename_on_disk(root: str, old: str, new: str) -> bool:
         new: New folder name
 
     Returns:
-        True when the album now lives at ``new`` (including when there was
-        nothing on disk to move). False, with nothing changed, when the target
-        folder or manifest already exists or a move failed; the caller keeps
-        ``old``.
+        True when the album now lives at ``new``: including when there was
+        nothing on disk to move, and when the move was already done (nothing
+        left under ``old`` and something under ``new``), which is what a crash
+        between the move and saving the state leaves behind. False, with
+        nothing changed, when the target folder or manifest already exists
+        beside an ``old`` that is still there, or a move failed; the caller
+        keeps ``old``.
     """
     if old == new:
         return True
@@ -256,7 +259,10 @@ def rename_on_disk(root: str, old: str, new: str) -> bool:
         (os.path.join(root, old), os.path.join(root, new), os.path.isdir),
         (os.path.join(root, f"{old}.json"), os.path.join(root, f"{new}.json"), _is_regular_file),
     ]
-    if any(os.path.lexists(target) for _, target, _ in pairs):
+    targets_exist = any(os.path.lexists(target) for _, target, _ in pairs)
+    if targets_exist and not any(is_ours(source) for source, _, is_ours in pairs):
+        return True
+    if targets_exist:
         return False
     moved: list[tuple[str, str]] = []
     try:
