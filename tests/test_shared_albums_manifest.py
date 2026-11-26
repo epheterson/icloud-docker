@@ -16,6 +16,7 @@ from src.shared_albums.manifest import (
     read_items,
     read_manifest,
     rebase_paths,
+    repoint_manifest,
     write_if_changed,
 )
 from src.shared_albums.state import AlbumState
@@ -264,3 +265,35 @@ class TestRebasePaths:
             None,
         ]
         assert moved[0].live_video == "Shared Albums/Beach Week 2025/a.MOV"
+
+
+class TestRepointManifest:
+    def test_rewrites_only_paths_under_the_old_folder(self, tmp_path):
+        path = str(tmp_path / "Hike.json")
+        items = [
+            ManifestItem(id="S1", file="Shared Albums/Beach Week/a.JPG", live_video="Shared Albums/Beach Week/a.MOV"),
+            ManifestItem(id="S2", file="Shared Albums/Hike/b.JPG"),
+            ManifestItem(id="S3", file=None),
+        ]
+        write_if_changed(path, build_manifest(_album(), items, ["main"]))
+        assert repoint_manifest(path, "Shared Albums/Beach Week", "Shared Albums/Beach") is True
+        read = read_items(path)
+        assert [i.file for i in read] == ["Shared Albums/Beach/a.JPG", "Shared Albums/Hike/b.JPG", None]
+        assert read[0].live_video == "Shared Albums/Beach/a.MOV"
+        # Nothing else moved: a second run finds nothing to change.
+        assert repoint_manifest(path, "Shared Albums/Beach Week", "Shared Albums/Beach") is False
+
+    def test_unknown_fields_and_odd_items_survive(self, tmp_path):
+        path = tmp_path / "m.json"
+        path.write_text(json.dumps({"items": [{"id": "S1", "file": "A/x.JPG", "later": 7}, "junk"], "extra": 1}))
+        assert repoint_manifest(str(path), "A", "B") is True
+        data = json.loads(path.read_text())
+        assert data["items"] == [{"id": "S1", "file": "B/x.JPG", "later": 7}, "junk"]
+        assert data["extra"] == 1
+
+    def test_a_missing_or_unreadable_manifest_is_left_alone(self, tmp_path):
+        assert repoint_manifest(str(tmp_path / "nope.json"), "A", "B") is False
+        bad = tmp_path / "bad.json"
+        bad.write_text("{not json")
+        assert repoint_manifest(str(bad), "A", "B") is False
+        assert bad.read_text() == "{not json", "not set aside: it is another album's"

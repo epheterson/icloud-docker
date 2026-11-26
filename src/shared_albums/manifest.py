@@ -156,6 +156,13 @@ def read_items(path: str) -> list[ManifestItem] | None:
     return items
 
 
+def rebase_path(path: str | None, old_prefix: str, new_prefix: str) -> str | None:
+    """``path`` moved from under ``old_prefix`` to under ``new_prefix``; anything else is returned as it is."""
+    if path is not None and path.startswith(old_prefix + "/"):
+        return new_prefix + path[len(old_prefix) :]
+    return path
+
+
 def rebase_paths(items: list[ManifestItem], old_prefix: str, new_prefix: str) -> list[ManifestItem]:
     """Point items at a renamed folder.
 
@@ -168,12 +175,34 @@ def rebase_paths(items: list[ManifestItem], old_prefix: str, new_prefix: str) ->
         The items with ``file`` and ``live_video`` rewritten where they were under ``old_prefix``
     """
 
-    def rebase(path: str | None) -> str | None:
-        if path is not None and path.startswith(old_prefix + "/"):
-            return new_prefix + path[len(old_prefix) :]
-        return path
+    return [
+        replace(
+            item,
+            file=rebase_path(item.file, old_prefix, new_prefix),
+            live_video=rebase_path(item.live_video, old_prefix, new_prefix),
+        )
+        for item in items
+    ]
 
-    return [replace(item, file=rebase(item.file), live_video=rebase(item.live_video)) for item in items]
+
+def repoint_manifest(path: str, old_prefix: str, new_prefix: str) -> bool:
+    """Rewrite a manifest on disk after a folder was renamed.
+
+    Works on the raw file, so nothing else in it changes. A manifest that is
+    missing or unreadable is left alone (not set aside: it is another album's).
+
+    Returns:
+        True when the manifest was rewritten
+    """
+    data = read_manifest(path, set_aside=False)
+    if data is None:
+        return False
+    for item in data["items"]:
+        if isinstance(item, dict):
+            for key in ("file", "live_video"):
+                if isinstance(item.get(key), str):
+                    item[key] = rebase_path(item[key], old_prefix, new_prefix)
+    return write_if_changed(path, data)
 
 
 def write_if_changed(path: str, manifest: dict[str, Any]) -> bool:
