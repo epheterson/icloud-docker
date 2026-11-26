@@ -10,13 +10,14 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
+import stat
 import unicodedata
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
 from src import get_logger
-from src.shared_albums import state_file_path
+from src.shared_albums import atomic_write, state_file_path
+from src.shared_albums.manifest import read_manifest
 
 LOGGER = get_logger()
 
@@ -62,20 +63,31 @@ class SharedAlbumsState:
     albums: dict[str, AlbumState] = field(default_factory=dict)
 
     @classmethod
-    def load(cls, path: str | None = None) -> SharedAlbumsState:
+    def load(cls, path: str | None = None, manifests_root: str | None = None) -> SharedAlbumsState:
         """Read the state; an empty one when the file is missing.
 
         A corrupt or other-version file is moved aside as ``<name>.corrupt`` and
-        an empty state is returned, so the next cycle re-lists everything rather
-        than stopping. Nothing is ever deleted because of it.
+        the state starts over, so the next cycle re-lists everything rather
+        than stopping. Nothing is ever deleted because of it. An I/O error
+        other than "not found" is raised, not mistaken for an empty state.
+
+        When the state starts over (missing or unreadable) and ``manifests_root``
+        is given, each album that has a manifest there is brought back with the
+        ``created``, ``added`` and ``removed`` dates, name, owner and folder its
+        manifest holds, so a lost state does not re-stamp them. Its change tag
+        is left empty, so it is listed again.
+
+        Args:
+            path: State file (defaults to ``/config/shared-albums.json``)
+            manifests_root: The ``Shared Albums`` directory, to recover dates from
         """
         path = path or state_file_path(STATE_FILENAME)
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
         except FileNotFoundError:
-            return cls(path=path)
-        except OSError, ValueError:
+            return cls(path=path, albums=recover_albums(manifests_root))
+        except ValueError:
             data = None
         try:
             if data is None or data["version"] != FORMAT_VERSION:
@@ -93,27 +105,61 @@ class SharedAlbumsState:
                 os.replace(path, path + ".corrupt")
             except OSError:
                 LOGGER.warning("Could not set the unreadable Shared Albums state file aside.")
-            return cls(path=path)
+            return cls(path=path, albums=recover_albums(manifests_root))
 
     def save(self) -> None:
-        """Write the state atomically (temp file, then rename)."""
+        """Write the state atomically and durably."""
         data: dict[str, Any] = {
             "version": FORMAT_VERSION,
             "rootctag": self.rootctag,
             "albums": {guid: asdict(album) for guid, album in sorted(self.albums.items())},
         }
-        folder = os.path.dirname(self.path) or "."
-        os.makedirs(folder, exist_ok=True)
-        fd, temp_path = tempfile.mkstemp(dir=folder, prefix=".shared-albums-", suffix=".tmp")
+        text = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        atomic_write(self.path, text.encode("utf-8"))
+
+
+def recover_albums(root: str | None) -> dict[str, AlbumState]:
+    """Rebuild album records from the manifests on disk.
+
+    Args:
+        root: The ``Shared Albums`` directory, or None to recover nothing
+
+    Returns:
+        Albums by guid, from every manifest that names its album id and its
+        added date. A manifest that cannot be read is skipped and left alone.
+    """
+    albums: dict[str, AlbumState] = {}
+    if root is None:
+        return albums
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return albums
+    for name in names:
+        path = os.path.join(root, name)
+        if not name.endswith(".json") or not os.path.isfile(path):
+            continue
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, sort_keys=True, ensure_ascii=False)
-                f.write("\n")
-            os.replace(temp_path, self.path)
-        except BaseException:
-            if os.path.exists(temp_path):
-                os.unlink(temp_path)
-            raise
+            data = read_manifest(path, set_aside=False)
+        except OSError:
+            continue
+        if data is None or not isinstance(data.get("id"), str) or not isinstance(data.get("added"), str):
+            continue
+        folder = name[: -len(".json")]
+        albums.setdefault(
+            data["id"],
+            AlbumState(
+                guid=data["id"],
+                name=data.get("album") or folder,
+                folder=folder,
+                ctag=None,
+                owner=data.get("owner"),
+                created=data.get("created"),
+                added=data["added"],
+                removed=data.get("removed"),
+            ),
+        )
+    return albums
 
 
 def clean_folder_name(name: str | None) -> str:
@@ -148,20 +194,30 @@ def assign_folder(state: SharedAlbumsState, album) -> str:
     known = state.albums.get(album.guid)
     if known is not None and known.name == album.name:
         return known.folder
-    taken = {a.folder.casefold() for guid, a in state.albums.items() if guid != album.guid}
+    # Every folder and every manifest name (``<folder>.json``) another album holds.
+    taken = set()
+    for guid, other in state.albums.items():
+        if guid != album.guid:
+            taken.update((other.folder.casefold(), f"{other.folder}.json".casefold()))
     base = clean_folder_name(album.name)
     owner = clean_folder_name(album.owner_first_name) if album.owner_first_name else None
-    if owner:
-        base_candidates = [base, f"{base} ({owner})"]
-    else:
-        base_candidates = [base]
-    for candidate in base_candidates:
-        if candidate.casefold() not in taken:
+    candidates = [base, f"{base} ({owner})"] if owner else [base]
+    for candidate in candidates:
+        if not _clashes(candidate, taken):
             return candidate
     number = 2
-    while f"{base_candidates[-1]} ({number})".casefold() in taken:
+    while _clashes(f"{candidates[-1]} ({number})", taken):
         number += 1
-    return f"{base_candidates[-1]} ({number})"
+    return f"{candidates[-1]} ({number})"
+
+
+def _clashes(folder: str, taken: set[str]) -> bool:
+    """Whether this folder, or its manifest, would land on a name another album holds.
+
+    An album called ``Foo.json`` has a folder named like ``Foo``'s manifest, and
+    ``Foo``'s manifest is named like its folder, so both directions count.
+    """
+    return folder.casefold() in taken or f"{folder}.json".casefold() in taken
 
 
 def rename_on_disk(root: str, old: str, new: str) -> bool:
@@ -181,20 +237,33 @@ def rename_on_disk(root: str, old: str, new: str) -> bool:
     if old == new:
         return True
     pairs = [
-        (os.path.join(root, old), os.path.join(root, new)),
-        (os.path.join(root, f"{old}.json"), os.path.join(root, f"{new}.json")),
+        (os.path.join(root, old), os.path.join(root, new), os.path.isdir),
+        (os.path.join(root, f"{old}.json"), os.path.join(root, f"{new}.json"), _is_regular_file),
     ]
-    if any(os.path.lexists(target) for _, target in pairs):
+    if any(os.path.lexists(target) for _, target, _ in pairs):
         return False
     moved: list[tuple[str, str]] = []
     try:
-        for source, target in pairs:
-            if os.path.lexists(source):
+        for source, target, is_ours in pairs:
+            # A folder of another album can be named like this album's manifest
+            # (an album called "Foo.json"); only a plain file is the manifest.
+            if is_ours(source):
                 os.rename(source, target)
                 moved.append((source, target))
     except OSError as e:
         LOGGER.warning(f"Could not rename a Shared Album folder: {e!s}")
         for source, target in reversed(moved):
-            os.rename(target, source)
+            try:
+                os.rename(target, source)
+            except OSError as undo_error:
+                LOGGER.warning(f"Could not undo a partial Shared Album rename: {undo_error!s}")
         return False
     return True
+
+
+def _is_regular_file(path: str) -> bool:
+    """True for a plain file, not a folder, link or anything else."""
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False

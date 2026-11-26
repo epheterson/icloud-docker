@@ -13,6 +13,7 @@ from src.shared_albums.state import (
     SharedAlbumsState,
     assign_folder,
     clean_folder_name,
+    recover_albums,
     rename_on_disk,
 )
 
@@ -85,6 +86,22 @@ class TestAssignFolder:
         state = _state(_known("A1", "Beach Week", "Beach Week"), _known("A2", "Hike", "Hike"))
         assert assign_folder(state, _album("A2", "Beach Week", owner="Alex")) == "Beach Week (Alex)"
 
+    def test_album_named_like_another_albums_manifest_is_kept_apart(self):
+        # "Foo.json" as a folder would sit where album "Foo"'s manifest goes.
+        state = _state(_known("A1", "Foo", "Foo"))
+        assert assign_folder(state, _album("A2", "Foo.json", owner="Alex")) == "Foo.json (Alex)"
+
+    def test_album_whose_manifest_would_land_on_another_albums_folder_is_kept_apart(self):
+        # Album "Foo" would write Foo.json, which is the folder of the album "Foo.json".
+        state = _state(_known("A1", "Foo.json", "Foo.json"))
+        assert assign_folder(state, _album("A2", "Foo", owner="Alex")) == "Foo (Alex)"
+
+    def test_numbered_candidates_also_avoid_manifest_names(self):
+        state = _state(
+            _known("A1", "Foo", "Foo"), _known("A2", "Foo", "Foo (Sam)"), _known("A3", "x", "Foo (Sam) (2).json"),
+        )
+        assert assign_folder(state, _album("A4", "Foo", owner="Sam")) == "Foo (Sam) (3)"
+
     def test_assign_does_not_change_state(self):
         state = _state()
         assign_folder(state, _album())
@@ -149,6 +166,37 @@ class TestRenameOnDisk:
         (tmp_path / "Beach Week.json").write_text("{}")
         assert rename_on_disk(str(tmp_path), "Beach Week", "New") is True
         assert (tmp_path / "New.json").exists()
+
+    def test_a_folder_named_like_the_manifest_is_not_moved_as_one(self, tmp_path):
+        # Album "Foo.json" has a folder called "Foo.json"; renaming album "Foo" must leave it be.
+        (tmp_path / "Foo").mkdir()
+        (tmp_path / "Foo.json").mkdir()
+        (tmp_path / "Foo.json" / "IMG_1.JPG").write_bytes(b"x")
+        assert rename_on_disk(str(tmp_path), "Foo", "Bar") is True
+        assert (tmp_path / "Bar").is_dir()
+        assert (tmp_path / "Foo.json" / "IMG_1.JPG").read_bytes() == b"x"
+        assert not (tmp_path / "Bar.json").exists()
+
+    def test_a_manifest_that_is_a_link_is_not_moved(self, tmp_path):
+        (tmp_path / "elsewhere.json").write_text("{}")
+        (tmp_path / "Foo.json").symlink_to(tmp_path / "elsewhere.json")
+        assert rename_on_disk(str(tmp_path), "Foo", "Bar") is True
+        assert (tmp_path / "Foo.json").is_symlink()
+        assert not (tmp_path / "Bar.json").exists()
+
+    def test_failed_rollback_is_logged_not_raised(self, tmp_path, caplog):
+        (tmp_path / "Beach Week").mkdir()
+        (tmp_path / "Beach Week.json").write_text("{}")
+
+        def always_fail_after_first(source, target):
+            if str(source).endswith(".json") or str(source).endswith("New"):
+                msg = "busy"
+                raise OSError(msg)
+            os.replace(source, target)
+
+        with patch("src.shared_albums.state.os.rename", side_effect=always_fail_after_first):
+            assert rename_on_disk(str(tmp_path), "Beach Week", "New") is False
+        assert "Could not undo a partial" in caplog.text
 
     def test_failed_second_move_puts_the_folder_back(self, tmp_path):
         (tmp_path / "Beach Week").mkdir()
@@ -219,6 +267,12 @@ class TestStateFile:
             assert SharedAlbumsState.load(str(path)).albums == {}
         assert "Could not set the unreadable" in caplog.text
 
+    def test_an_io_error_is_raised_not_mistaken_for_an_empty_state(self, tmp_path):
+        folder = tmp_path / "shared-albums.json"
+        folder.mkdir()
+        with pytest.raises(OSError):
+            SharedAlbumsState.load(str(folder))
+
     def test_unknown_album_keys_are_ignored(self, tmp_path):
         path = tmp_path / "shared-albums.json"
         album = {
@@ -239,3 +293,88 @@ class TestStateFile:
         with patch("src.shared_albums.state.os.replace", side_effect=OSError("disk full")), pytest.raises(OSError):
             state.save()
         assert os.listdir(tmp_path) == []
+
+
+class TestRecoverFromManifests:
+    def _manifest(self, root, folder, guid="A1", **fields):
+        data = {
+            "album": folder,
+            "id": guid,
+            "owner": "Sam",
+            "created": "2024-06-30T19:04:00Z",
+            "added": "2026-12-01",
+            "removed": None,
+            "items": [],
+        }
+        data.update(fields)
+        (root / f"{folder}.json").write_text(json.dumps(data))
+
+    def test_corrupt_state_recovers_dates_from_manifests(self, tmp_path):
+        root = tmp_path / "Shared Albums"
+        root.mkdir()
+        self._manifest(root, "Beach Week", "A1")
+        self._manifest(root, "Hike", "A2", removed="2026-12-05", owner=None, created=None)
+        state_path = tmp_path / "shared-albums.json"
+        state_path.write_text("{not json")
+
+        loaded = SharedAlbumsState.load(str(state_path), manifests_root=str(root))
+
+        beach = loaded.albums["A1"]
+        assert (beach.name, beach.folder, beach.owner, beach.created, beach.added, beach.removed) == (
+            "Beach Week",
+            "Beach Week",
+            "Sam",
+            "2024-06-30T19:04:00Z",
+            "2026-12-01",
+            None,
+        )
+        assert beach.ctag is None, "recovered albums are listed again"
+        assert loaded.albums["A2"].removed == "2026-12-05"
+        assert (tmp_path / "shared-albums.json.corrupt").exists()
+        # A recovered album keeps its folder.
+        assert assign_folder(loaded, _album("A1", "Beach Week")) == "Beach Week"
+
+    def test_missing_state_also_recovers(self, tmp_path):
+        root = tmp_path / "Shared Albums"
+        root.mkdir()
+        self._manifest(root, "Beach Week", "A1")
+        assert "A1" in SharedAlbumsState.load(str(tmp_path / "shared-albums.json"), manifests_root=str(root)).albums
+
+    def test_good_state_is_not_overridden_by_manifests(self, tmp_path):
+        root = tmp_path / "Shared Albums"
+        root.mkdir()
+        self._manifest(root, "Beach Week", "A1")
+        state = SharedAlbumsState(path=str(tmp_path / "shared-albums.json"))
+        state.save()
+        assert SharedAlbumsState.load(state.path, manifests_root=str(root)).albums == {}
+
+    def test_unusable_manifests_are_skipped_and_left_alone(self, tmp_path):
+        root = tmp_path / "Shared Albums"
+        root.mkdir()
+        (root / "bad.json").write_text("{not json")
+        (root / "folder.json").mkdir()
+        (root / "notes.txt").write_text("x")
+        (root / "old.json.corrupt").write_text("{}")
+        self._manifest(root, "No Id", "A9", id=None)
+        self._manifest(root, "No Added", "A8", added=None)
+        self._manifest(root, "Good", "A1")
+        (root / "Dup.json").write_text((root / "Good.json").read_text())
+        folder_as_manifest = root / "Dir.json"
+        folder_as_manifest.mkdir()
+
+        albums = recover_albums(str(root))
+
+        assert list(albums) == ["A1"]
+        assert albums["A1"].folder == "Dup", "the first manifest by name wins"  # Dup sorts before Good
+        assert (root / "bad.json").read_text() == "{not json", "other manifests are never moved aside"
+
+    def test_unreadable_manifest_is_skipped(self, tmp_path):
+        root = tmp_path / "Shared Albums"
+        root.mkdir()
+        self._manifest(root, "Good", "A1")
+        with patch("src.shared_albums.state.read_manifest", side_effect=OSError("denied")):
+            assert recover_albums(str(root)) == {}
+
+    def test_nothing_to_recover_without_a_folder(self, tmp_path):
+        assert recover_albums(None) == {}
+        assert recover_albums(str(tmp_path / "missing")) == {}
