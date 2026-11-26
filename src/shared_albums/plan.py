@@ -343,7 +343,12 @@ class _Planner:
         library = self.library.match(fingerprint, second, stem, kind)
         if library is not None:
             entry, how = library
-            return ManifestItem(file=entry.path, in_library=True, match=how, **facts)
+            live_rel = None
+            if asset.live_video:
+                # The library usually keeps no video of its own, so the album's video is kept.
+                own = self.library.live_video(entry)
+                live_rel = own.path if own else self._queue_video(asset, f"{SHARED_ALBUMS_FOLDER}/{album_folder}", filename)
+            return ManifestItem(file=entry.path, live_video=live_rel, in_library=True, match=how, **facts)
 
         duplicate = _name_key(second, stem) in self.known
         self.plan.unsure.extend((asset, e) for e in self.library.unsure(second, stem, kind))

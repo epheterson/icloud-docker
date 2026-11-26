@@ -238,11 +238,25 @@ class TestFiles:
             "IMG_8812 (2).MOV",
         ]
 
-    def test_live_video_of_a_library_matched_photo_is_not_downloaded(self):
+    def test_a_library_still_without_its_own_video_gets_the_albums_video(self):
         live = {"size": 500, "type": "com.apple.quicktime-movie"}
         result = _run({"A1": [FakeAsset("S1", live_video=live)]}, index=_index({}))
+        assert [(d.rel_path, d.version) for d in result.downloads] == [
+            ("Shared Albums/Beach Week/IMG_8812.MOV", "live_video"),
+        ]
+        item = result.items["A1"][0]
+        assert item.in_library is True
+        assert item.live_video == "Shared Albums/Beach Week/IMG_8812.MOV"
+
+    def test_a_library_still_with_its_own_video_points_at_it(self):
+        live = {"size": 500, "type": "com.apple.quicktime-movie"}
+        index = _index(
+            {"asset_id": "L1"},
+            {"path": "Sam/2025/07/04/IMG_8812.MOV", "kind": "video", "variant": "live_video", "asset_id": "L1"},
+        )
+        result = _run({"A1": [FakeAsset("S1", live_video=live)]}, index=index)
         assert result.downloads == []
-        assert result.items["A1"][0].live_video is None
+        assert result.items["A1"][0].live_video == "Sam/2025/07/04/IMG_8812.MOV"
 
     def test_mtime_is_capture_time_else_date_added(self):
         result = _run(
