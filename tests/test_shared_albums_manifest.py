@@ -198,6 +198,18 @@ class TestReadItems:
         assert (tmp_path / "Beach Week.json.corrupt").read_bytes() == content.encode("latin-1")
         assert "could not be read" in caplog.text
 
+    def test_an_earlier_set_aside_manifest_is_never_overwritten(self, tmp_path):
+        path = tmp_path / "Beach Week.json"
+        for number, content in enumerate(["{first", "{second", "{third"]):
+            path.write_text(content)
+            assert read_items(str(path)) is None, number
+        names = {p.name: p.read_text() for p in tmp_path.iterdir()}
+        assert names == {
+            "Beach Week.json.corrupt": "{first",
+            "Beach Week.json.corrupt.1": "{second",
+            "Beach Week.json.corrupt.2": "{third",
+        }
+
     def test_corrupt_manifest_that_cannot_be_moved_still_gives_none(self, tmp_path, caplog):
         path = tmp_path / "Beach Week.json"
         path.write_text("{not json")

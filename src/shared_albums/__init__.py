@@ -69,3 +69,24 @@ def atomic_write(path: str, payload: bytes) -> None:
             os.close(dir_fd)
     except OSError:
         pass
+
+
+def set_aside(path: str) -> bool:
+    """Move an unreadable file to ``<path>.corrupt`` so nothing overwrites what is in it.
+
+    When that name is taken by an earlier set-aside, ``.corrupt.1``, ``.corrupt.2`` and so on
+    are tried, so no earlier copy is ever replaced.
+
+    Returns:
+        Whether the file was moved
+    """
+    target = f"{path}.corrupt"
+    number = 0
+    while os.path.lexists(target):
+        number += 1
+        target = f"{path}.corrupt.{number}"
+    try:
+        os.replace(path, target)
+    except OSError:
+        return False
+    return True

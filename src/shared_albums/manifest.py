@@ -10,12 +10,12 @@ when its content changes, so backups do not churn.
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Any
 
 from src import get_logger
 from src.shared_albums import atomic_write
+from src.shared_albums import set_aside as move_aside
 
 LOGGER = get_logger()
 
@@ -110,7 +110,7 @@ def read_manifest(path: str, set_aside: bool = True) -> dict[str, Any] | None:
     Args:
         path: The manifest
         set_aside: When the file is not a manifest, move it to ``<path>.corrupt``
-            (with a warning) so the next write cannot overwrite what is in it
+            (``.corrupt.1`` and so on when taken, with a warning) so the next write cannot overwrite what is in it
 
     Returns:
         The manifest, or None when the file is missing or was unusable. An I/O
@@ -128,9 +128,7 @@ def read_manifest(path: str, set_aside: bool = True) -> dict[str, Any] | None:
         return data
     if set_aside:
         LOGGER.warning("A Shared Album manifest could not be read; keeping a copy as .corrupt and starting it over.")
-        try:
-            os.replace(path, path + ".corrupt")
-        except OSError:
+        if not move_aside(path):
             LOGGER.warning("Could not set the unreadable manifest aside.")
     return None
 

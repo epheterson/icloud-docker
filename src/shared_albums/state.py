@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
 from src import get_logger
-from src.shared_albums import atomic_write, state_file_path
+from src.shared_albums import atomic_write, set_aside, state_file_path
 from src.shared_albums.manifest import read_manifest
 
 LOGGER = get_logger()
@@ -111,9 +111,7 @@ class SharedAlbumsState:
             )
         except ValueError, KeyError, TypeError, AttributeError:
             LOGGER.warning("The Shared Albums state file could not be read; starting over and keeping a copy.")
-            try:
-                os.replace(path, path + ".corrupt")
-            except OSError:
+            if not set_aside(path):
                 LOGGER.warning("Could not set the unreadable Shared Albums state file aside.")
             return cls(path=path, albums=recover_albums(manifests_root))
 

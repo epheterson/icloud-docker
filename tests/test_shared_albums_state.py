@@ -263,6 +263,14 @@ class TestStateFile:
         assert (tmp_path / "shared-albums.json.corrupt").read_text() == content
         assert "could not be read" in caplog.text
 
+    def test_an_earlier_set_aside_state_is_never_overwritten(self, tmp_path):
+        path = tmp_path / "shared-albums.json"
+        for content in ("{first", "{second"):
+            path.write_text(content)
+            SharedAlbumsState.load(str(path))
+        assert (tmp_path / "shared-albums.json.corrupt").read_text() == "{first"
+        assert (tmp_path / "shared-albums.json.corrupt.1").read_text() == "{second"
+
     def test_unreadable_state_that_cannot_be_moved_still_starts_empty(self, tmp_path, caplog):
         path = tmp_path / "shared-albums.json"
         path.write_text("{not json")

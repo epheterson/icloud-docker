@@ -646,6 +646,29 @@ class TestLostFiles:
         assert env.cycle(service).new == 1
         assert os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_8812.JPG"))
 
+    def test_a_deleted_manifest_is_written_again_without_waiting_for_a_change(self, env):
+        beach = _beach()
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        os.remove(os.path.join(env.root, "Beach Week.json"))
+        listed = beach.listed
+        env.cycle(service)
+        assert beach.listed == listed + 1
+        assert [i["id"] for i in env.manifest("Beach Week")["items"]] == ["S1", "S2"]
+        assert env.state().albums["A1"].ctag == "t1"
+
+    def test_an_unreadable_manifest_is_set_aside_and_written_again(self, env):
+        beach = _beach()
+        service = FakeSharedStreams([beach])
+        env.cycle(service)
+        manifest_path = os.path.join(env.root, "Beach Week.json")
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        env.cycle(service)
+        assert os.path.exists(manifest_path + ".corrupt")
+        assert [i["id"] for i in env.manifest("Beach Week")["items"]] == ["S1", "S2"]
+        assert beach.listed == 2
+
     def test_nothing_lost_means_nothing_listed(self, env):
         self._with_library_copy(env)
         beach = _beach()

@@ -162,10 +162,14 @@ def _force_lost_files(state: SharedAlbumsState, root: str, photos_root: str) -> 
     or downloads the album copy. One stat per manifest item, in this background step only.
 
     Items that vanished from the album, or that are marked unavailable, are not looked at.
+    An album whose manifest is missing or unreadable (the file is set aside) is listed again
+    too, so the manifest is rewritten rather than left absent until the album next changes.
     """
     for album in state.albums.values():
-        items = read_items(_manifest_path(root, album.folder)) or []
-        if any(
+        items = read_items(_manifest_path(root, album.folder))
+        if items is None:
+            album.ctag = None
+        elif any(
             not (_usable(photos_root, item.file) and _usable(photos_root, item.live_video))
             for item in items
             if item.removed is None and item.unavailable is None
