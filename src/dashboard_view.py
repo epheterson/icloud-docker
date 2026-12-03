@@ -62,6 +62,17 @@ def _count(n: Any) -> str:
     return f"{int(n):,}"
 
 
+def _shared_albums_line(shared: Any) -> str | None:
+    """"Shared Albums: 52 albums, 3 new photos", from the last step's record (None when it never ran)."""
+    if not isinstance(shared, dict) or shared.get("albums") is None:
+        return None
+    albums, new, failed = shared["albums"], shared["new"], shared["failed"]
+    parts = [f"{_count(albums)} album{'' if albums == 1 else 's'}", f"{_count(new)} new photo{'' if new == 1 else 's'}"]
+    if failed:
+        parts.append(f"{_count(failed)} failed")
+    return "Shared Albums: " + ", ".join(parts)
+
+
 def _service_view(service: dict) -> dict[str, Any]:
     stats = service.get("stats") or {}
     facts = []
@@ -108,6 +119,7 @@ def _service_view(service: dict) -> dict[str, Any]:
         "libraries": libraries,
         "all_indexing": all_indexing,
         "problem": problem,
+        "shared_albums_line": _shared_albums_line(service.get("shared_albums")),
     }
 
 

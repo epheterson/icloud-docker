@@ -2201,3 +2201,16 @@ class TestWebAuthRegionEndpoints(unittest.TestCase):
 
         self.assertEqual(response.status_code, 302)
         self.assertEqual(get_api.call_args.kwargs["server_region"], "china")
+
+
+def test_the_photos_card_carries_the_shared_albums_record(tmp_path):
+    from unittest.mock import patch as _patch
+
+    from src import web
+
+    with (
+        _patch("src.web.web_signals.get_sync_state", return_value={"shared_albums": {"albums": 2, "new": 1, "failed": 0}}),
+        _patch("src.web.web_signals.pending_force_syncs", return_value=[]),
+    ):
+        service = web._build_service({"photos": {"destination": str(tmp_path)}}, "photos", ".mounted")  # noqa: SLF001
+    assert service["shared_albums"] == {"albums": 2, "new": 1, "failed": 0}
