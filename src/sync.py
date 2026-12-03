@@ -2059,7 +2059,9 @@ def sync(dry_run: bool = False, check_files: int | None = None):
 
 def _interruptible_sleep(total_seconds: int) -> None:
     """Sleep up to ``total_seconds`` in short chunks, returning early
-    when ``web_signals.pending_force_syncs()`` reports any sentinel.
+    when ``web_signals.due_force_syncs()`` reports a request whose
+    cooldown is over (one still cooling down must not wake the loop
+    every chunk only to be left queued).
 
     The ``import src.web_signals`` is best-effort so a vanilla mandarons
     build without the web-UI module still runs (it falls back to a
@@ -2086,5 +2088,5 @@ def _interruptible_sleep(total_seconds: int) -> None:
         chunk = min(_CHUNK, remaining)
         sleep(chunk)
         remaining -= chunk
-        if _ws.pending_force_syncs():
+        if _ws.due_force_syncs():
             return

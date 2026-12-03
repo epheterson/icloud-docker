@@ -1038,6 +1038,42 @@ class TestApiSync(unittest.TestCase):
         self.assertIn("drive", body["queued"])
         fake_req.assert_called_with("drive")
 
+    def test_api_sync_says_when_a_queued_pass_will_run(self):
+        """A caller learns whether the pass starts now or waits out the
+        cooldown after the previous one."""
+        import time as _time
+        from unittest.mock import patch
+
+        now = _time.time()
+        with (
+            patch.object(web.web_signals, "request_force_sync", return_value=True),
+            patch.object(web.web_signals, "force_sync_due_at", side_effect=lambda svc: now + 600),
+            patch.object(web.time, "time", return_value=now),
+        ):
+            response = _csrf_post(
+                self._client(),
+                "/api/sync",
+                data={"service": "photos"},
+                headers={"Accept": "application/json"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"queued": ["photos"], "runs_in_seconds": {"photos": 600}})
+
+    def test_api_sync_reports_zero_when_due_now(self):
+        from unittest.mock import patch
+
+        with (
+            patch.object(web.web_signals, "request_force_sync", return_value=True),
+            patch.object(web.web_signals, "force_sync_due_at", return_value=0.0),
+        ):
+            response = _csrf_post(
+                self._client(),
+                "/api/sync",
+                data={"service": "photos"},
+                headers={"Accept": "application/json"},
+            )
+        self.assertEqual(response.get_json()["runs_in_seconds"], {"photos": 0})
+
     def test_api_sync_all_queues_both_configured_services(self):
         from unittest.mock import patch
 

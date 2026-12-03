@@ -1462,13 +1462,13 @@ class TestInterruptibleSleep(unittest.TestCase):
 
     def test_long_interval_chunks_and_polls_sentinels(self):
         """``> _CHUNK`` should produce multiple sleep calls AND call
-        ``pending_force_syncs()`` between each chunk."""
+        ``due_force_syncs()`` between each chunk."""
         from unittest.mock import patch
 
         with (
             patch("src.sync.sleep") as mock_sleep,
             patch(
-                "src.web_signals.pending_force_syncs",
+                "src.web_signals.due_force_syncs",
                 return_value=[],
             ) as mock_pending,
         ):
@@ -1478,14 +1478,14 @@ class TestInterruptibleSleep(unittest.TestCase):
         self.assertEqual(mock_pending.call_count, 3)
 
     def test_long_interval_returns_early_when_sentinel_fires(self):
-        """If ``pending_force_syncs`` reports any sentinel mid-loop,
-        the helper exits without consuming the remaining chunks."""
+        """If ``due_force_syncs`` reports a request mid-loop, the helper
+        exits without consuming the remaining chunks."""
         from unittest.mock import patch
 
         with (
             patch("src.sync.sleep") as mock_sleep,
             patch(
-                "src.web_signals.pending_force_syncs",
+                "src.web_signals.due_force_syncs",
                 side_effect=[[], ["drive"]],
             ) as mock_pending,
         ):
@@ -1493,6 +1493,21 @@ class TestInterruptibleSleep(unittest.TestCase):
         # Exited after the second chunk -> 2 sleeps + 2 polls.
         self.assertEqual(mock_sleep.call_count, 2)
         self.assertEqual(mock_pending.call_count, 2)
+
+    def test_a_request_still_cooling_down_does_not_wake_the_loop(self):
+        """Waking for it would only leave it queued and poll again, every
+        chunk, for the rest of the cooldown."""
+        from unittest.mock import patch
+
+        from src import web_signals
+
+        with (
+            patch("src.sync.sleep") as mock_sleep,
+            patch.object(web_signals, "pending_force_syncs", return_value=["photos"]),
+            patch.object(web_signals, "force_sync_due_at", return_value=float("inf")),
+        ):
+            sync._interruptible_sleep(6)  # noqa: SLF001
+        self.assertEqual(sum(c.args[0] for c in mock_sleep.call_args_list), 6)
 
 
 
