@@ -1565,7 +1565,12 @@ def create_app(testing: bool = False) -> Flask:
         # Browser form submit gets a redirect; API consumers (curl,
         # monitors) get JSON. Distinguished by Accept header.
         if request.headers.get("Accept", "").startswith("application/json"):
-            return jsonify({"queued": queued})
+            # When each queued pass may start: now, or once the cooldown
+            # after the previous pass is over (see FORCE_SYNC_COOLDOWN_SEC).
+            # The loop takes it up within a few seconds of that time.
+            now = time.time()
+            runs_in = {svc: max(0, round(web_signals.force_sync_due_at(svc) - now)) for svc in queued}
+            return jsonify({"queued": queued, "runs_in_seconds": runs_in})
         return redirect(url_for("dashboard"))
 
     @app.route("/household/<account_id>", methods=["GET"])

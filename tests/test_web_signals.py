@@ -99,6 +99,82 @@ class TestForceSyncSentinels(unittest.TestCase):
             self.assertFalse(web_signals.consume_force_sync("photos"))
 
 
+class TestForceSyncCooldown(unittest.TestCase):
+    """A "Sync now" request waits out FORCE_SYNC_COOLDOWN_SEC after the
+    previous pass of that service, so a caller stuck in a loop cannot keep
+    the account calling Apple back to back. It is deferred, never dropped."""
+
+    COOL = web_signals.FORCE_SYNC_COOLDOWN_SEC
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._patcher = patch.object(web_signals, "_config_dir", return_value=self.tmp)
+        self._patcher.start()
+        self.addCleanup(self._patcher.stop)
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_the_cooldown_is_half_an_hour(self):
+        self.assertEqual(self.COOL, 1800)
+
+    def test_with_no_pass_on_record_a_request_runs_at_once(self):
+        web_signals.request_force_sync("photos")
+        self.assertEqual(web_signals.force_sync_due_at("photos"), 0.0)
+        self.assertEqual(web_signals.due_force_syncs(), ["photos"])
+        self.assertTrue(web_signals.consume_force_sync("photos"))
+
+    def test_a_request_soon_after_a_pass_finished_stays_queued(self):
+        web_signals.record_sync_completion("photos")
+        web_signals.request_force_sync("photos")
+        self.assertFalse(web_signals.consume_force_sync("photos"))
+        self.assertEqual(web_signals.pending_force_syncs(), ["photos"])
+        self.assertEqual(web_signals.due_force_syncs(), [])
+
+    def test_it_runs_once_the_cooldown_is_over(self):
+        web_signals.record_sync_completion("photos")
+        finished = web_signals.get_sync_state("photos")["completed_at"]
+        web_signals.request_force_sync("photos")
+        self.assertEqual(web_signals.force_sync_due_at("photos"), finished + self.COOL)
+        self.assertEqual(web_signals.due_force_syncs(now=finished + self.COOL - 1), [])
+        self.assertEqual(web_signals.due_force_syncs(now=finished + self.COOL), ["photos"])
+        with patch.object(web_signals.time, "time", return_value=finished + self.COOL):
+            self.assertTrue(web_signals.consume_force_sync("photos"))
+        self.assertEqual(web_signals.pending_force_syncs(), [])
+
+    def test_a_pass_that_started_and_failed_still_counts(self):
+        """A failed pass records a start but no new finish; the start alone
+        must hold the cooldown, or a failing account is the easiest to hammer."""
+        web_signals.record_service_running("photos", running=True)
+        web_signals.record_service_running("photos", running=False)
+        started = web_signals.get_sync_state("photos")["last_started_at"]
+        self.assertEqual(web_signals.force_sync_due_at("photos"), started + self.COOL)
+
+    def test_the_later_of_start_and_finish_counts(self):
+        web_signals.record_service_running("photos", running=True)
+        web_signals.record_sync_completion("photos")
+        state = web_signals.get_sync_state("photos")
+        self.assertGreaterEqual(state["completed_at"], state["last_started_at"])
+        self.assertEqual(web_signals.force_sync_due_at("photos"), state["completed_at"] + self.COOL)
+
+    def test_each_service_cools_down_on_its_own(self):
+        web_signals.record_sync_completion("drive")
+        web_signals.request_force_sync("drive")
+        web_signals.request_force_sync("photos")
+        self.assertEqual(web_signals.due_force_syncs(), ["photos"])
+
+    def test_a_burst_of_requests_is_one_pass(self):
+        web_signals.record_sync_completion("photos")
+        finished = web_signals.get_sync_state("photos")["completed_at"]
+        for _ in range(50):
+            web_signals.request_force_sync("photos")
+        with patch.object(web_signals.time, "time", return_value=finished + self.COOL):
+            self.assertTrue(web_signals.consume_force_sync("photos"))
+            self.assertFalse(web_signals.consume_force_sync("photos"))
+
+
 class TestSyncStatePersistence(unittest.TestCase):
     """``record_sync_completion`` + ``get_sync_state`` + ``_load_state`` /
     ``_save_state`` round-trip through the on-disk JSON file."""

@@ -161,6 +161,35 @@ def request_force_sync(service: str) -> bool:
         return False
 
 
+# A "Sync now" request is never dropped, but it never starts a pass sooner
+# than this after the previous pass of that service started or finished.
+# The trigger is reachable by scripts as well as the button, and a caller
+# stuck in a loop must not be able to keep the account calling Apple
+# back to back: a burst of requests collapses into one deferred pass.
+FORCE_SYNC_COOLDOWN_SEC = 30 * 60
+
+
+def force_sync_due_at(service: str) -> float:
+    """Epoch time from which a queued request for ``service`` may run.
+
+    The later of the last pass's start and finish, plus the cooldown. A
+    pass that failed has a start but no new finish, so it still counts.
+    0.0 when no pass was ever recorded.
+    """
+    entry = get_sync_state(service)
+    last = max(
+        float(entry.get("last_started_at") or 0),
+        float(entry.get("completed_at") or 0),
+    )
+    return last + FORCE_SYNC_COOLDOWN_SEC if last else 0.0
+
+
+def due_force_syncs(now: float | None = None) -> list[str]:
+    """Queued services whose cooldown is over: the ones worth waking for."""
+    now = time.time() if now is None else now
+    return [service for service in pending_force_syncs() if force_sync_due_at(service) <= now]
+
+
 def pending_force_syncs() -> list[str]:
     """Return services currently queued for an immediate sync.
 
@@ -177,10 +206,15 @@ def consume_force_sync(service: str) -> bool:
     """Atomically check + delete the sentinel. Sync loop calls this on
     each iteration; True means "user requested an immediate run."
 
+    A request still inside the cooldown (``force_sync_due_at``) is left
+    queued and reported as False; it runs once the cooldown is over.
+
     ``os.unlink`` raises ``FileNotFoundError`` if another caller beat us
     to it — treated as "no request" rather than an error.
     """
     if service not in _VALID_SERVICES:
+        return False
+    if force_sync_due_at(service) > time.time():
         return False
     try:
         os.unlink(_sentinel_path(service))
@@ -240,7 +274,7 @@ def record_service_running(service: str, *, running: bool) -> None:
     state = _load_state()
     entry = state.get(service, {})
     if running:
-        entry["running_since"] = time.time()
+        entry["running_since"] = entry["last_started_at"] = time.time()
     elif entry.pop("running_since", None) is None:
         return
     state[service] = entry
