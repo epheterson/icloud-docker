@@ -1,5 +1,7 @@
-icloudpy @ git+https://github.com/epheterson/icloudpy@5835bb62a6f8b97d93f5da862caf85c12159a866
+icloudpy @ git+https://github.com/epheterson/icloudpy@ce228b12e2fcab69ea1d7b4ad5f0dd49d1dfdc46
 ruamel.yaml==0.19.1
 python-magic==0.4.27
 requests~=2.34.2
 flask==3.1.3
+# The visual check for unsure Shared Album matches; the feature works without it.
+pillow==13.0.0

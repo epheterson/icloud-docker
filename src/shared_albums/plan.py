@@ -209,7 +209,12 @@ class Library:
         return min(entries, key=lambda e: (-e.pixels, e.path))
 
     def match(self, fingerprint: str | None, second: int | None, stem: str, kind: str) -> tuple[Entry, str] | None:
-        """Tier 1 (fingerprint), then tier 2 (capture second, name and kind), against original files only."""
+        """Tier 1 (fingerprint), then tier 2 (capture second, name and kind), against original files only.
+
+        Tier 2 skips an edited library photo: an album shows the edit, and the library keeps only
+        the original, so standing in for the album copy would lose the edit. A fingerprint match
+        is the album's own original, so an edit made later in the library does not matter.
+        """
         if self.index is None:
             return None
         if MATCH_BY_FINGERPRINT and fingerprint:
@@ -220,7 +225,7 @@ class Library:
             found = [
                 e
                 for e in self.usable(self.index.by_second(second, variant="original"))
-                if e.kind == kind and same_name(e.stem, stem)
+                if e.kind == kind and not e.edited and same_name(e.stem, stem)
             ]
             if found:
                 return self.best(found), MATCH_TIME_AND_NAME
@@ -234,14 +239,16 @@ class Library:
         """
         if self.index is None or second is None:
             return []
-        same_second = [e for e in self.usable(self.index.by_second(second, variant="original")) if e.kind == kind]
+        same_second = [
+            e for e in self.usable(self.index.by_second(second, variant="original")) if e.kind == kind and not e.edited
+        ]
         found = [e for e in same_second if not same_name(e.stem, stem)]
         for hours in range(1, _MAX_HOUR_SHIFT + 1):
             for shifted in (second - hours * 3600, second + hours * 3600):
                 found.extend(
                     e
                     for e in self.usable(self.index.by_second(shifted, variant="original"))
-                    if e.kind == kind and same_name(e.stem, stem)
+                    if e.kind == kind and not e.edited and same_name(e.stem, stem)
                 )
         return sorted(found, key=lambda e: (-e.pixels, e.path))[:_MAX_UNSURE]
 
@@ -263,6 +270,7 @@ class Planner:
     """
 
     def __init__(self, index: PhotoIndex | None, existing: dict[str, str], root: str | None):
+        """Start a cycle from the photo index and the album files already on disk (see ``known_from_items``)."""
         self.library = Library(index, root)
         self.root = root
         self.known = dict(existing)

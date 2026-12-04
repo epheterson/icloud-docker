@@ -2,9 +2,10 @@
 
 Reads which albums changed, lists only those, plans one file per photo
 against the photo index, downloads what is missing, and writes a manifest per
-album. It never deletes anything: an album or photo Apple drops stays on disk
-and is marked ``removed`` in its manifest, and a listing or download that fails
-leaves that album exactly as it was, to be tried again next cycle.
+album. An album or photo Apple drops stays on disk and is marked ``removed`` in
+its manifest, and a listing or download that fails leaves that album exactly as
+it was, to be tried again next cycle. The only removal is ``reconcile`` replacing
+an album copy with the library original of the same photo.
 """
 
 from __future__ import annotations
@@ -327,6 +328,7 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
                 f"Shared Albums service ({type(e).__name__}); skipping it.",
             )
             _missing_service_logged = True
+        web_signals.record_shared_albums_problem("unavailable")
         return None
 
     root = os.path.join(photos_root, SHARED_ALBUMS_FOLDER)

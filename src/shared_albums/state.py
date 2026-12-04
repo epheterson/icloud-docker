@@ -205,7 +205,7 @@ def clean_file_name(name: str | None, fallback: str) -> str:
     return cleaned or fallback
 
 
-def assign_folder(state: SharedAlbumsState, album) -> str:
+def assign_folder(state: SharedAlbumsState, album: Any) -> str:
     """Choose the album's folder name under ``Shared Albums/``.
 
     An album that is already known and has not been renamed keeps its folder.

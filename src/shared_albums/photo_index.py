@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
 from src import get_logger
+from src.photo_path_utils import photo_has_edit
 from src.shared_albums import atomic_write, state_file_path
 
 if TYPE_CHECKING:
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
 LOGGER = get_logger()
 
 INDEX_FILENAME = "photo-index.json"
-FORMAT_VERSION = 4
+FORMAT_VERSION = 5
 # The file sizes worth indexing. A Live Photo's own video is indexed too, under the
 # variant "live_video", so a reconcile can tell that a library copy has a video of its
 # own; photo lookups never return it.
@@ -54,6 +55,7 @@ class Entry:
         pixels: Width times height of the original, 0 when unknown
         variant: Which file this is: ``original`` or ``live_video`` (a Live Photo's video)
         asset_id: The library asset's id (its master record name); a Live Photo's video carries its still's
+        edited: The library photo has an edit, so its original is not what an album shows
     """
 
     library: str
@@ -65,6 +67,7 @@ class Entry:
     pixels: int
     variant: str = ORIGINAL
     asset_id: str = ""
+    edited: bool = False
 
 
 class PhotoIndex:
@@ -202,6 +205,7 @@ class Recorder:
                 pixels=_pixels(photo),
                 variant=LIVE_VIDEO if live else file_size,
                 asset_id=photo.id,
+                edited=photo_has_edit(photo),
             )
             with self._lock:
                 self.index.add(entry)

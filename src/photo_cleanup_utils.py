@@ -45,8 +45,9 @@ def remove_obsolete_files(
             protect the mount-marker sentinel file from cleanup.
         recycle_bin: ``RecycleBin`` to move removed files to instead of
             deleting them. The delete limit applies the same either way.
-        exclude_dirs: Directories that are never entered: nothing under them
-            is removed, and their files do not count towards the delete limit.
+        exclude_dirs: Directories cleanup leaves alone: nothing under them is
+            removed or even stat'ed, and their files do not count towards the
+            delete limit.
             Used for ``Shared Albums``, which cleanup must not touch
             however the libraries are laid out.
 
@@ -72,11 +73,12 @@ def remove_obsolete_files(
     candidates = []
     present = 0
     for path in Path(destination_path).rglob("*"):
+        # Before ``is_file``: an excluded file costs no stat (its folder resolves once).
+        if skipped and _real_in(path, real_parents).startswith(skipped):
+            continue
         if not path.is_file():
             continue
         local_file = str(path.absolute())
-        if skipped and _real_in(path, real_parents).startswith(skipped):
-            continue
         if recycle_bin and recycle_bin.contains(local_file):
             continue  # what is in the bin is not part of the library
         present += 1

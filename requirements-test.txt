@@ -7,6 +7,3 @@ pytest==9.2.0
 pytest-cov==7.1.0
 ruff==0.17.6
 pre-commit==4.7.0
-
-# Optional at runtime (the visual check for unsure Shared Album matches); the tests need it to draw images.
-pillow==13.0.0

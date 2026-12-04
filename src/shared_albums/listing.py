@@ -91,7 +91,9 @@ def list_changes(service: Any, state: SharedAlbumsState, exclude: Collection[str
     The album list always comes from a full ``changes(None)`` call, never from an
     answer to the saved cursor, which can name only the albums that moved: an album
     is "gone" only when a full list lacks it. The cursor call, when there is a
-    cursor, only adds the albums Apple says changed.
+    cursor, only adds the albums Apple says changed. Without a cursor the change
+    tags decide alone: the full call's change lists name every album, so reading
+    them would re-list everything each cycle.
 
     Args:
         service: icloudpy's shared streams service
@@ -105,7 +107,7 @@ def list_changes(service: Any, state: SharedAlbumsState, exclude: Collection[str
         an exclude can never be bypassed by a nameless album.
     """
     full = service.changes(None)
-    changed_ids = service.changes(state.rootctag).changed_ids if state.rootctag else full.changed_ids
+    changed_ids = service.changes(state.rootctag).changed_ids if state.rootctag else set()
     service.views(full.albums)
     listing = Listing(rootctag=full.rootctag)
     for album in full.albums:

@@ -48,6 +48,7 @@ class _Source:
     """
 
     def __init__(self, asset: Any, mtime: datetime | None):
+        """Wrap ``asset``; ``mtime`` is what the written file is stamped with."""
         self._asset = asset
         self.id = asset.id
         self.added_date = mtime or datetime.now(UTC)
