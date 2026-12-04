@@ -378,7 +378,14 @@ def _build_service(config: dict, service: str, marker_filename: str) -> dict[str
         ),
         "stats": stats,
         # Written by the Shared Albums step into the same record, so no extra read.
-        "shared_albums": state.get("shared_albums"),
+        # Until the step first finishes, a switched-on feature says its first
+        # run is the slow one.
+        "shared_albums": state.get("shared_albums")
+        or (
+            {"first_run": True}
+            if service == "photos" and config_parser.get_photos_shared_albums(config=config) is not None
+            else None
+        ),
         "syncing_since_relative": (
             web_signals.format_relative_time(state["running_since"]) if state.get("running_since") else None
         ),

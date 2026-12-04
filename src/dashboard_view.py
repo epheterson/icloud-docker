@@ -64,6 +64,8 @@ def _count(n: Any) -> str:
 
 def _shared_albums_line(shared: Any) -> str | None:
     """"Shared Albums: 52 albums, 3 new photos", from the last step's record (None when it never ran)."""
+    if isinstance(shared, dict) and shared.get("first_run"):
+        return "Shared Albums: first run, a little slower this once"
     if not isinstance(shared, dict) or shared.get("albums") is None:
         return None
     albums, new, failed = shared["albums"], shared["new"], shared["failed"]
