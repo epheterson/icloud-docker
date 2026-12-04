@@ -148,6 +148,15 @@ def test_the_album_list_always_comes_from_a_full_call():
     assert service.asked == [None, "r1"]
 
 
+def test_without_a_cursor_the_tags_decide_alone():
+    """The full call names every album as changed; trusting that re-listed every album, every cycle,
+    whenever the cursor had not been saved (any failing file holds it back)."""
+    albums = [FakeAlbum("A1"), FakeAlbum("A2", name="Hike", ctag="t9")]
+    service = FakeService(albums, changed_ids={"A1", "A2"})
+    listing = list_changes(service, _state(_known("A1"), _known("A2", "Hike"), rootctag=None), set())
+    assert [a.guid for a in listing.pending] == ["A2"]
+
+
 def test_without_a_cursor_one_full_call_is_enough():
     service = FakeService([FakeAlbum("A1")])
     list_changes(service, _state(rootctag=None), set())

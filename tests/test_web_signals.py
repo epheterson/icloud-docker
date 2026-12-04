@@ -190,6 +190,13 @@ class TestSyncStatePersistence(unittest.TestCase):
 
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_a_shared_albums_problem_replaces_the_last_counts(self):
+        web_signals.record_shared_albums(albums=52, new=3, failed=1)
+        web_signals.record_shared_albums_problem("failed")
+        shared = web_signals.get_sync_state("photos")["shared_albums"]
+        self.assertEqual(shared["problem"], "failed")
+        self.assertNotIn("albums", shared)
+
     def test_shared_albums_record_lives_in_the_photos_record_and_survives_a_completion(self):
         web_signals.record_shared_albums(albums=52, new=3, failed=1)
         web_signals.record_sync_completion("photos", files_downloaded=9)

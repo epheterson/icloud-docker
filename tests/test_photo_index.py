@@ -155,6 +155,20 @@ class TestRecording:
             "original",
         )
 
+    def test_an_edited_photo_is_recorded_as_edited(self, tmp_path):
+        recorder = self._recorder(tmp_path)
+        plain, edited = _photo("IMG_0001.JPG"), _photo("IMG_0002.JPG", fingerprint="fp-2")
+        edited._asset_record = {"fields": {"resJPEGFullRes": {"value": {}}}}  # noqa: SLF001
+        plain._asset_record = {"fields": {}}  # noqa: SLF001
+        with photo_index.recording(recorder):
+            for photo in (plain, edited):
+                path = generate_photo_path(photo, "original", str(tmp_path), None)
+                with open(path, "wb") as f:
+                    f.write(b"data")
+                collect_download_task(photo, "original", str(tmp_path), set(), None, None)
+        assert recorder.index.by_fingerprint("fp-beach-1")[0].edited is False
+        assert recorder.index.by_fingerprint("fp-2")[0].edited is True
+
     def test_new_file_is_recorded_only_after_it_is_written(self, tmp_path):
         recorder = self._recorder(tmp_path)
         photo = _photo("IMG_0002.JPG", size=9, fingerprint="fp-new")

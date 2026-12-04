@@ -12,7 +12,7 @@ from icloudpy.exceptions import ICloudPyServiceNotActivatedException
 
 import tests
 from src import read_config, sync, web_signals
-from src.shared_albums import photo_index, step
+from src.shared_albums import SHARED_ALBUMS_FOLDER, photo_index, step
 from src.shared_albums.photo_index import PhotoIndex
 from src.shared_albums.state import SharedAlbumsState
 from src.shared_albums.step import SharedAlbumsResult, sync_shared_albums
@@ -129,10 +129,12 @@ class TestOffAndMissing:
 
     def test_an_old_icloudpy_is_said_once_and_skipped(self, env, caplog):
         api = SimpleNamespace()
-        assert sync_shared_albums(env.config, api, env.photos) is None
-        assert sync_shared_albums(env.config, api, env.photos) is None
+        with patch("src.web_signals.record_shared_albums_problem") as told:
+            assert sync_shared_albums(env.config, api, env.photos) is None
+            assert sync_shared_albums(env.config, api, env.photos) is None
         assert caplog.text.count("too old to read them") == 1
         assert not os.path.exists(env.photos)
+        told.assert_called_with("unavailable")
 
     def test_an_error_reading_the_album_list_raises_and_changes_nothing(self, env):
         service = FakeSharedStreams([_beach()])
@@ -429,14 +431,31 @@ class TestInSyncLoop:
         assert stats is not None
         assert calls == ["photos", "shared albums"]
 
+    def test_album_files_never_count_as_photo_downloads(self, config):
+        def step(_config, _api, destination):
+            album = os.path.join(destination, SHARED_ALBUMS_FOLDER, "Beach Week")
+            os.makedirs(album)
+            with open(os.path.join(album, "IMG_1.JPG"), "wb") as f:
+                f.write(b"x")
+
+        with (
+            patch("src.sync.sync_photos.sync_photos"),
+            patch("src.sync._perform_shared_albums", side_effect=step),
+        ):
+            stats = sync._perform_photos_sync(config, SimpleNamespace(photos=object()), sync.SyncState(), 15)  # noqa: SLF001
+        assert stats.photos_downloaded == 0
+        assert SHARED_ALBUMS_FOLDER not in stats.albums_synced
+
     def test_step_error_does_not_fail_photo_pass(self, config, caplog):
         with patch(
             "src.shared_albums.step.sync_shared_albums",
             side_effect=RuntimeError("https://example.invalid/secret-token"),
         ):
-            sync._perform_shared_albums(config, SimpleNamespace(), "photos")  # noqa: SLF001
+            with patch("src.web_signals.record_shared_albums_problem") as told:
+                sync._perform_shared_albums(config, SimpleNamespace(), "photos")  # noqa: SLF001
         assert "RuntimeError" in caplog.text
         assert "secret-token" not in caplog.text
+        told.assert_called_once_with("failed")
 
     def test_step_runs_through_the_loop_helper(self, config):
         with patch("src.shared_albums.step.sync_shared_albums") as run:

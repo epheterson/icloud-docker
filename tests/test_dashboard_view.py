@@ -101,6 +101,12 @@ class TestServices(unittest.TestCase):
             "Shared Albums: first run, a little slower this once",
         )
 
+    def test_a_step_that_cannot_run_says_why(self):
+        line = lambda problem: self._one(shared_albums={"problem": problem})["shared_albums_line"]  # noqa: E731
+        self.assertEqual(line("unavailable"), "Shared Albums: not available (needs a newer iCloudPy)")
+        self.assertEqual(line("failed"), "Shared Albums: last run failed, retrying next cycle")
+        self.assertIsNone(line("something else"))
+
     def test_no_dashboard_line_until_the_step_has_run(self):
         self.assertIsNone(self._one()["shared_albums_line"])
         self.assertIsNone(self._one(shared_albums={})["shared_albums_line"])

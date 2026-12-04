@@ -139,6 +139,20 @@ class TestAgainstTheLibrary:
         assert result.downloads == []
         assert (item.file, item.in_library, item.match) == ("Sam/2025/07/04/IMG_8812.HEIC", True, "time and name")
 
+    def test_an_edited_library_photo_never_stands_in_for_the_album_copy(self):
+        """The album shows the edit; the library keeps the original. Matching by time and name would
+        leave the edit backed up nowhere, so the album copy is downloaded."""
+        result = _run({"A1": [FakeAsset("S1", fingerprint="different")]}, index=index_of({"edited": True}))
+        assert len(result.downloads) == 1
+        assert result.items["A1"][0].in_library is False
+        assert result.unsure == []
+
+    def test_a_fingerprint_match_holds_even_when_the_library_photo_was_edited_later(self):
+        asset = FakeAsset("S1", filename="IMG_0001.JPG", created=TAKEN + timedelta(days=3))
+        result = _run({"A1": [asset]}, index=index_of({"edited": True}))
+        assert result.downloads == []
+        assert result.items["A1"][0].match == "fingerprint"
+
     def test_library_fingerprint_match_skips_download(self):
         asset = FakeAsset("S1", filename="IMG_0001.JPG", created=TAKEN + timedelta(days=3))
         result = _run({"A1": [asset]}, index=index_of({}))
