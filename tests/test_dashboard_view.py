@@ -85,6 +85,12 @@ class TestServices(unittest.TestCase):
             "Shared Albums: 1 album, 1 new photo, 2 failed",
         )
 
+    def test_the_first_run_says_it_is_slower_once(self):
+        self.assertEqual(
+            self._one(shared_albums={"first_run": True})["shared_albums_line"],
+            "Shared Albums: first run, a little slower this once",
+        )
+
     def test_no_dashboard_line_until_the_step_has_run(self):
         self.assertIsNone(self._one()["shared_albums_line"])
         self.assertIsNone(self._one(shared_albums={})["shared_albums_line"])
