@@ -98,6 +98,12 @@ class TestNothingChanged(unittest.TestCase):
             photos = _Photos(feeds={"PrimarySync": [_page(["CPLMemory", kind])]})
             self.assertFalse(tokens.nothing_changed(photos, _saved(), self.NOW), kind)
 
+    def test_the_log_says_what_changed(self):
+        photos = _Photos(feeds={"PrimarySync": [_page(["CPLMemory", "CPLMaster", "CPLAsset", "CPLAsset"])]})
+        with self.assertLogs(tokens.LOGGER, level="INFO") as logs:
+            self.assertFalse(tokens.nothing_changed(photos, _saved(), self.NOW))
+        self.assertIn("(CPLAsset, CPLMaster), running it", logs.output[0])
+
     def test_a_refused_token_an_error_or_an_endless_feed_runs_the_pass(self):
         refused = _Photos(feeds={"PrimarySync": [_page(error="BAD_REQUEST")]})
         self.assertFalse(tokens.nothing_changed(refused, _saved(), self.NOW))

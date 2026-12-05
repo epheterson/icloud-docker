@@ -65,7 +65,9 @@ def _quiet_since(photos, library: str, token: str) -> bool:
         if "serverErrorCode" in result:
             LOGGER.info(f"Photo change feed refused the saved token ({result['serverErrorCode']}), running a full pass")
             return False
-        if any(r.get("recordType") not in HARMLESS_RECORD_TYPES for r in result.get("records") or []):
+        changed = sorted({r.get("recordType") for r in result.get("records") or []} - HARMLESS_RECORD_TYPES, key=str)
+        if changed:
+            LOGGER.info(f"Photos changed in iCloud since the last complete pass ({', '.join(map(str, changed))}), running it")
             return False
         if not result.get("moreComing"):
             return True
