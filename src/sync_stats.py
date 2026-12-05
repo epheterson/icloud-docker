@@ -52,6 +52,8 @@ class PhotoStats:
     albums_synced: list[str] = field(default_factory=list)
     duration_seconds: float = 0.0
     errors: list[str] = field(default_factory=list)
+    # True when iCloud reported no change and the pass was skipped.
+    unchanged: bool = False
 
     def has_activity(self) -> bool:
         """Check if there was any sync activity.

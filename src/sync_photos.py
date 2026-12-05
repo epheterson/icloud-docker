@@ -11,7 +11,7 @@ import os
 import requests
 from icloudpy import exceptions
 
-from src import config_parser, configure_icloudpy_logging, get_logger, recycle_bin
+from src import config_parser, configure_icloudpy_logging, get_logger, photo_change_tokens, recycle_bin, web_signals
 from src.album_sync_orchestrator import sync_album_photos
 from src.download_report import log_download_summary, reset_download_report
 from src.hardlink_registry import create_hardlink_registry
@@ -490,6 +490,10 @@ def _sync_photos(config, photos, recorder):
     # deletions.
     indexing_libraries = _libraries_still_indexing(photos, libraries)
 
+    # Read before the pass and saved only once it succeeds, so the next cycle
+    # asks iCloud what changed since this pass began (``nothing_changed``).
+    tokens = photo_change_tokens.current_tokens(photos, libraries)
+
     # Special handling for "All Photos" when hardlinks are enabled
     if use_hardlinks and download_all:
         sub_successful, sub_failed = _sync_all_photos_first_for_hardlinks(
@@ -601,6 +605,8 @@ def _sync_photos(config, photos, recorder):
 
     if recorder is not None:
         recorder.finish(libraries, failed_libraries | indexing_libraries)
+    if tokens and not (failed_libraries or indexing_libraries or total_failed):
+        web_signals.record_photo_change_tokens(tokens)
     log_download_summary()
     return total_successful, total_failed
 

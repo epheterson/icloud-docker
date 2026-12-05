@@ -242,6 +242,20 @@ class TestMemberThread(_Dirs):
         # The primary's card never saw any of it.
         self.assertEqual(web_signals.get_sync_state("photos"), {})
 
+    def test_an_unchanged_library_skips_the_pass(self):
+        from src import photo_change_tokens
+
+        self._sign_in()
+        with (
+            patch.object(photo_change_tokens, "skip_pass", return_value=True),
+            patch.object(sync_photos, "sync_photos") as real_pass,
+        ):
+            self._run(_fake_api([]))
+        real_pass.assert_not_called()
+        self.assertEqual(self._member_state()["status"], "ok")
+        with web_signals.as_account("member"):
+            self.assertEqual(web_signals.get_sync_state("photos")["files_downloaded"], 0)
+
     def test_plain_member_and_odd_result(self):
         self._sign_in()
         with patch.object(sync_photos, "sync_photos", return_value=None) as real_pass:

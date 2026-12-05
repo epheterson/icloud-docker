@@ -231,7 +231,7 @@ def _drive_pass(api, config: dict, member: dict) -> str | None:
 
 
 def _pass(api, config: dict, member: dict, adopt: str | None, drive_problem: str | None = None) -> None:
-    from src import photo_adopt, sync_photos
+    from src import photo_adopt, photo_change_tokens, sync_photos
 
     _status("syncing")
     web_signals.record_service_running("photos", running=True)
@@ -239,7 +239,11 @@ def _pass(api, config: dict, member: dict, adopt: str | None, drive_problem: str
     token = photo_adopt.ADOPTER.set(adopter)
     started = time.time()
     try:
-        result = sync_photos.sync_photos(config=member, photos=api.photos)
+        if photo_change_tokens.skip_pass(member, api.photos):
+            LOGGER.info("No photo changes in iCloud since the last complete pass; skipping it")
+            result = (0, 0)
+        else:
+            result = sync_photos.sync_photos(config=member, photos=api.photos)
     finally:
         photo_adopt.ADOPTER.reset(token)
         web_signals.record_service_running("photos", running=False)

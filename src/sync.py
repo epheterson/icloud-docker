@@ -22,6 +22,7 @@ from src import (
     configure_icloudpy_logging,
     get_logger,
     notify,
+    photo_change_tokens,
     read_config,
     sync_drive,
     sync_photos,
@@ -229,7 +230,8 @@ def _record_completion(service: str, stats) -> None:
             web_signals.record_sync_completion(
                 service="photos",
                 files_downloaded=stats.photos_downloaded,
-                files_skipped=stats.photos_skipped,
+                # A skipped pass counted nothing: keep the last pass's number.
+                files_skipped=None if stats.unchanged else stats.photos_skipped,
                 errors=len(stats.errors),
                 duration_seconds=stats.duration_seconds,
             )
@@ -874,6 +876,20 @@ def _perform_photos_sync(config, api, sync_state: SyncState, photos_sync_interva
             # before re-checking the marker.
             sync_state.photos_time_remaining = photos_sync_interval
             return None
+
+        # Nothing changed in iCloud since the last complete pass: skip the pass
+        # and the two walks of the destination that count around it.
+        if photo_change_tokens.skip_pass(config, api.photos):
+            LOGGER.info("No photo changes in iCloud since the last complete pass; skipping it")
+            stats.unchanged = True
+            stats.duration_seconds = time.time() - start_time
+            _publish_running("photos", True)
+            try:
+                _perform_shared_albums(config, api, destination_path)
+            finally:
+                _publish_running("photos", False)
+            sync_state.photos_time_remaining = photos_sync_interval
+            return stats
 
         # Count files before sync
         files_before = set()

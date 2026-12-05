@@ -696,6 +696,41 @@ class TestSync(unittest.TestCase):
         self.assertEqual(sync_state.photos_time_remaining, 35)
         mock_getsize.assert_called()
 
+    @patch("src.sync._perform_shared_albums")
+    @patch("src.sync.photo_change_tokens.skip_pass", return_value=True)
+    @patch("src.sync.sync_photos.sync_photos")
+    def test_an_unchanged_library_skips_the_pass_and_its_walks(self, mock_sync_photos, _skip, shared_albums):
+        sync_state = sync.SyncState()
+        with patch("src.sync.os.walk") as walk:
+            stats = sync._perform_photos_sync(  # noqa: SLF001
+                config=deepcopy(self.config),
+                api=SimpleNamespace(photos=object()),
+                sync_state=sync_state,
+                photos_sync_interval=10,
+            )
+        mock_sync_photos.assert_not_called()
+        walk.assert_not_called()
+        shared_albums.assert_called_once()
+        assert stats is not None
+        self.assertTrue(stats.unchanged)
+        self.assertEqual(sync_state.photos_time_remaining, 10)
+
+    def test_an_unchanged_pass_keeps_the_last_count_of_files_already_here(self):
+        import tempfile
+
+        from src import web_signals
+        from src.sync_stats import PhotoStats
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        patcher = patch.object(web_signals, "_config_dir", return_value=tmp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        web_signals.record_sync_completion("photos", files_downloaded=4, files_skipped=38714)
+        sync._record_completion("photos", PhotoStats(unchanged=True))  # noqa: SLF001
+        state = web_signals.get_sync_state("photos")
+        self.assertEqual((state["files_downloaded"], state["files_skipped"]), (0, 38714))
+
     @patch("src.sync.sync_photos.sync_photos")
     def test_perform_photos_sync_tracks_failed_downloads(self, mock_sync_photos):
         """Failed photo downloads should be recorded in stats.errors."""

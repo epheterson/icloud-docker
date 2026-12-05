@@ -296,6 +296,19 @@ def record_shared_albums(*, albums: int, new: int, failed: int) -> None:
 
 
 @_locked
+def record_photo_change_tokens(tokens: dict[str, str]) -> None:
+    """Remember each library's sync token as of the photos pass that just completed.
+
+    Read by the next pass to ask iCloud what changed since (``photo_change_tokens``).
+    """
+    state = _load_state()
+    entry = state.get("photos", {})
+    entry["change_tokens"] = {"tokens": dict(tokens), "full_at": time.time()}
+    state["photos"] = entry
+    _save_state(state)
+
+
+@_locked
 def record_cleanup_held(folder: str, *, held: int | None, present: int | None = None) -> None:
     """Remember that the delete limit held back photo cleanup of ``folder`` (``held=None``: it did not).
 
