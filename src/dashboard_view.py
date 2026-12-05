@@ -83,6 +83,20 @@ def _shared_albums_line(shared: Any) -> str | None:
     return "Shared Albums: " + ", ".join(parts)
 
 
+def cleanup_held_line(held: Any) -> str | None:
+    """Plain words for photo cleanup the delete limit is holding back (None when nothing is)."""
+    entries = [h for h in held.values() if isinstance(h, dict)] if isinstance(held, dict) else []
+    count = sum(int(h.get("held") or 0) for h in entries)
+    if not count:
+        return None
+    present = sum(int(h.get("present") or 0) for h in entries)
+    share = f" ({100 * count / present:.0f}% of the folder)" if present else ""
+    return (
+        f"Cleanup held: {_count(count)} files no longer in iCloud are kept{share}. "
+        "That is over the safety limit, so nothing was deleted."
+    )
+
+
 def _service_view(service: dict) -> dict[str, Any]:
     stats = service.get("stats") or {}
     facts = []
@@ -119,8 +133,12 @@ def _service_view(service: dict) -> dict[str, Any]:
         tone, when = "ok", f"Backed up {stats['last_sync_relative']}"
     else:
         tone, when = "idle", "Waiting for the first backup"
+    held = cleanup_held_line(service.get("cleanup_held"))
+    if held and tone == "ok":
+        tone, problem = "warn", f"{name} cleanup is held back"
     return {
         **service,
+        "cleanup_held_line": held,
         "tone": tone,
         "when": when,
         "facts": " · ".join(facts),
@@ -227,6 +245,9 @@ def _member(member: dict) -> dict[str, Any]:
         sentence = f"Backed up {backup['last_sync_relative']}" if backup.get("last_sync_relative") else "Backed up"
         new = backup.get("files_downloaded")
         detail = backup.get("detail") or (f"{_count(new)} new files" if new else None)
+        held = cleanup_held_line(backup.get("cleanup_held"))
+        if held:
+            tone, detail = "warn", held
     elif status == "needs_sign_in":
         tone, sentence = "err", "Sign-in has run out"
         detail = backup.get("detail")

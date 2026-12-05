@@ -391,6 +391,8 @@ def _build_service(config: dict, service: str, marker_filename: str) -> dict[str
         # Until the step first finishes, a switched-on feature says its first
         # run is the slow one.
         "shared_albums": _shared_albums_status(config, service, state),
+        # Written by photo cleanup when the delete limit holds it back.
+        "cleanup_held": state.get("cleanup_held") if service == "photos" else None,
         "syncing_since_relative": (
             web_signals.format_relative_time(state["running_since"]) if state.get("running_since") else None
         ),
@@ -584,6 +586,7 @@ def _member_backup(account_id: str, config: dict | None = None) -> dict[str, Any
         "approved": bool(member.get("approved")),
         "last_sync_relative": web_signals.format_relative_time(completed) if completed else None,
         "files_downloaded": photos.get("files_downloaded"),
+        "cleanup_held": photos.get("cleanup_held"),
         "adopted": member.get("adopted"),
         "shared_library": member.get("shared_library"),
         "drive": {

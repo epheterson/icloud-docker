@@ -206,6 +206,20 @@ class TestSyncStatePersistence(unittest.TestCase):
         self.assertEqual((shared["albums"], shared["new"], shared["failed"]), (52, 3, 1))
         self.assertGreater(shared["completed_at"], 0)
 
+    def test_held_cleanup_is_kept_per_folder_and_survives_a_completion(self):
+        web_signals.record_cleanup_held("/p/A", held=5, present=6)
+        web_signals.record_cleanup_held("/p/B", held=1, present=2)
+        web_signals.record_sync_completion("photos", files_downloaded=1)
+        web_signals.record_cleanup_held("/p/A", held=None)
+        held = web_signals.get_sync_state("photos")["cleanup_held"]
+        self.assertEqual(list(held), ["/p/B"])
+        web_signals.record_cleanup_held("/p/B", held=None)
+        self.assertNotIn("cleanup_held", web_signals.get_sync_state("photos"))
+
+    def test_clearing_a_folder_never_held_writes_nothing(self):
+        web_signals.record_cleanup_held("/p/A", held=None)
+        self.assertFalse(os.path.isfile(os.path.join(self.tmp, ".last-sync-state.json")))
+
     def test_record_ignores_unknown_service(self):
         web_signals.record_sync_completion("calendar", files_downloaded=1)
         # No JSON file should exist

@@ -373,3 +373,34 @@ class TestSymlinkedPhotosRoot:
         photo_cleanup_utils.remove_obsolete_files(str(real), set(), limit_percent=0, exclude_dirs={str(through_link / "Shared Albums")})
         assert (real / "Shared Albums" / "Beach Week" / "IMG_1.JPG").exists()
         assert not (real / "stale.jpg").exists()
+
+
+class TestHeldCleanupReachesTheDashboard:
+    """A cleanup the delete limit refuses is recorded, and cleared once one goes through."""
+
+    def test_refusal_is_recorded_then_cleared(self, tmp_path):
+        from src import web_signals
+
+        for name in ("keep.jpg", "gone1.jpg", "gone2.jpg"):
+            _write_file(str(tmp_path / name))
+        keep = {str(tmp_path / "keep.jpg")}
+        assert photo_cleanup_utils.remove_obsolete_files(str(tmp_path), keep, limit_percent=25) == set()
+        held = web_signals.get_sync_state("photos")["cleanup_held"][str(tmp_path)]
+        assert (held["held"], held["present"]) == (2, 3)
+
+        assert len(photo_cleanup_utils.remove_obsolete_files(str(tmp_path), keep, limit_percent=0)) == 2
+        assert "cleanup_held" not in web_signals.get_sync_state("photos")
+
+    def test_nothing_to_remove_clears_it(self, tmp_path):
+        from src import web_signals
+
+        _write_file(str(tmp_path / "keep.jpg"))
+        web_signals.record_cleanup_held(str(tmp_path), held=5, present=6)
+        photo_cleanup_utils.remove_obsolete_files(str(tmp_path), {str(tmp_path / "keep.jpg")})
+        assert "cleanup_held" not in web_signals.get_sync_state("photos")
+
+    def test_a_failing_dashboard_write_never_stops_cleanup(self, tmp_path):
+        _write_file(str(tmp_path / "gone.jpg"))
+        with patch("src.web_signals.record_cleanup_held", side_effect=OSError("disk full")):
+            removed = photo_cleanup_utils.remove_obsolete_files(str(tmp_path), set(), limit_percent=0)
+        assert removed == {str(tmp_path / "gone.jpg")}

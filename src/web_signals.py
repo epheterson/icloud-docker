@@ -296,6 +296,30 @@ def record_shared_albums(*, albums: int, new: int, failed: int) -> None:
 
 
 @_locked
+def record_cleanup_held(folder: str, *, held: int | None, present: int | None = None) -> None:
+    """Remember that the delete limit held back photo cleanup of ``folder`` (``held=None``: it did not).
+
+    Stored inside the photos record, one entry per cleaned folder, so the
+    dashboard reads it with the rest of that record. Clearing a folder that
+    was never held writes nothing.
+    """
+    state = _load_state()
+    entry = state.get("photos", {})
+    held_folders = dict(entry.get("cleanup_held") or {})
+    if held is None:
+        if held_folders.pop(folder, None) is None:
+            return
+    else:
+        held_folders[folder] = {"held": int(held), "present": int(present or 0), "at": time.time()}
+    if held_folders:
+        entry["cleanup_held"] = held_folders
+    else:
+        entry.pop("cleanup_held", None)
+    state["photos"] = entry
+    _save_state(state)
+
+
+@_locked
 def record_shared_albums_problem(problem: str) -> None:
     """Remember that the Shared Albums step could not run: ``unavailable`` or ``failed``.
 

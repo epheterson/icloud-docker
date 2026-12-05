@@ -162,6 +162,34 @@ class TestServices(unittest.TestCase):
         self.assertFalse(self._one()["all_indexing"])
 
 
+class TestHeldCleanup(unittest.TestCase):
+    HELD = {"/icloud/photos/A": {"held": 56779, "present": 62354}, "/icloud/photos/B": "junk"}
+
+    def test_line(self):
+        self.assertEqual(
+            view.cleanup_held_line(self.HELD),
+            "Cleanup held: 56,779 files no longer in iCloud are kept (91% of the folder). "
+            "That is over the safety limit, so nothing was deleted.",
+        )
+        self.assertIn("kept. That", view.cleanup_held_line({"/a": {"held": 3}}))
+        for nothing in (None, {}, "junk", {"/a": {"held": 0}}):
+            self.assertIsNone(view.cleanup_held_line(nothing))
+
+    def test_the_photos_card_warns(self):
+        service = view.people(_status(services=[_service(cleanup_held=self.HELD)]))[0]["services"][0]
+        self.assertEqual((service["tone"], service["problem"]), ("warn", "Photos cleanup is held back"))
+        self.assertTrue(service["cleanup_held_line"].startswith("Cleanup held: 56,779"))
+
+    def test_a_worse_state_is_not_softened(self):
+        service = _service(cleanup_held=self.HELD, marker_present=False)
+        self.assertEqual(view.people(_status(services=[service]))[0]["services"][0]["tone"], "err")
+
+    def test_a_members_card_warns(self):
+        member = view.people(_status(household=[_member("ok", cleanup_held=self.HELD)]))[1]
+        self.assertEqual(member["tone"], "warn")
+        self.assertTrue(member["detail"].startswith("Cleanup held: 56,779"))
+
+
 class TestMainAccount(unittest.TestCase):
     def _me(self, **over):
         return view.people(_status(**over))[0]

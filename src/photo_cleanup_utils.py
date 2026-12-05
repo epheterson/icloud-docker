@@ -27,6 +27,20 @@ def _real_in(path: Path, real_parents: dict[Path, str]) -> str:
     return os.path.join(real_parents[parent], os.path.normcase(path.name))
 
 
+def _record_held(destination_path: str, held: int | None, present: int | None = None) -> None:
+    """Tell the dashboard whether the delete limit held this folder's cleanup back.
+
+    Otherwise a refusal is a log line only, and one repeated every cycle goes
+    unseen. Best effort: the dashboard must never stop a sync.
+    """
+    from src import web_signals
+
+    try:
+        web_signals.record_cleanup_held(destination_path, held=held, present=present)
+    except Exception as e:  # noqa: BLE001
+        LOGGER.debug(f"web_signals: record_cleanup_held raised: {e!s}")
+
+
 def remove_obsolete_files(
     destination_path: str | None,
     tracked_files: set[str] | None,
@@ -89,11 +103,13 @@ def remove_obsolete_files(
         candidates.append((path, local_file))
 
     if not candidates:
+        _record_held(destination_path, None)
         return removed_paths
 
     if limit_percent > 0 and present:
         delete_percent = 100 * len(candidates) / present
         if delete_percent > limit_percent:
+            _record_held(destination_path, len(candidates), present)
             LOGGER.error(
                 f"Refusing to remove {len(candidates)} of {present} files "
                 f"({delete_percent:.0f}%) under {destination_path} — over the "
@@ -105,6 +121,7 @@ def remove_obsolete_files(
                 f"limit) if the deletions are genuinely wanted.",
             )
             return removed_paths
+    _record_held(destination_path, None)
 
     for path, local_file in candidates:
         try:
