@@ -603,10 +603,9 @@ def _sync_photos(config, photos, recorder):
                 exclude_dirs=shared_albums_dir,
             )
 
-    if recorder is not None:
-        recorder.finish(libraries, failed_libraries | indexing_libraries)
+    indexed = recorder is not None and recorder.finish(libraries, failed_libraries | indexing_libraries)
     if tokens and not (failed_libraries or indexing_libraries or total_failed):
-        web_signals.record_photo_change_tokens(tokens)
+        web_signals.record_photo_change_tokens(tokens, indexed=indexed)
     log_download_summary()
     return total_successful, total_failed
 

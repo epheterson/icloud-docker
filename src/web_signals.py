@@ -296,14 +296,16 @@ def record_shared_albums(*, albums: int, new: int, failed: int) -> None:
 
 
 @_locked
-def record_photo_change_tokens(tokens: dict[str, str]) -> None:
+def record_photo_change_tokens(tokens: dict[str, str], *, indexed: bool = False) -> None:
     """Remember each library's sync token as of the photos pass that just completed.
 
     Read by the next pass to ask iCloud what changed since (``photo_change_tokens``).
+    ``indexed`` says the same pass wrote the photo index, so the next one can
+    compare a changed photo against what is on disk.
     """
     state = _load_state()
     entry = state.get("photos", {})
-    entry["change_tokens"] = {"tokens": dict(tokens), "full_at": time.time()}
+    entry["change_tokens"] = {"tokens": dict(tokens), "full_at": time.time(), "indexed": indexed}
     state["photos"] = entry
     _save_state(state)
 

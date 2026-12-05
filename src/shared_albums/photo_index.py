@@ -78,6 +78,7 @@ class PhotoIndex:
         self.path = path
         self._by_second: dict[int, list[Entry]] = {}
         self._by_fingerprint: dict[str, list[Entry]] = {}
+        self._by_asset: dict[tuple[str, str], list[Entry]] = {}
         self._complete: set[str] = set()
 
     def add(self, entry: Entry) -> None:
@@ -88,6 +89,12 @@ class PhotoIndex:
         found.append(entry)
         if entry.fingerprint:
             self._by_fingerprint.setdefault(entry.fingerprint, []).append(entry)
+        if entry.asset_id:
+            self._by_asset.setdefault((entry.library, entry.asset_id), []).append(entry)
+
+    def by_asset(self, library: str, asset_id: str) -> list[Entry]:
+        """Entries of one library asset (its original, and a Live Photo's video)."""
+        return self._by_asset.get((library, asset_id), [])
 
     def by_fingerprint(self, fingerprint: str, variant: str | None = None) -> list[Entry]:
         """Entries whose original has this fingerprint; ``variant="original"`` skips edits."""
@@ -212,7 +219,7 @@ class Recorder:
         except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError):
             LOGGER.debug("Photo index: skipped a photo whose details could not be read.")
 
-    def finish(self, libraries: list[str], not_finished: set[str]) -> None:
+    def finish(self, libraries: list[str], not_finished: set[str]) -> bool:
         """End a successful pass: mark the libraries it completed, and save.
 
         A library counts as complete only if it did not fail or still index, and
@@ -221,6 +228,9 @@ class Recorder:
         Args:
             libraries: Libraries the pass synced
             not_finished: Those among them that failed or are still being indexed
+
+        Returns:
+            True when the index was written
         """
         done = set() if self.failed else {n for n in libraries if n not in not_finished}
         self.index.mark_complete(done)
@@ -228,6 +238,8 @@ class Recorder:
             self.index.save()
         except OSError as e:
             LOGGER.warning(f"Could not write the photo index: {e!s}")
+            return False
+        return True
 
 
 _CURRENT: contextvars.ContextVar[Recorder | None] = contextvars.ContextVar("shared_albums_recorder", default=None)

@@ -7,16 +7,26 @@ sync token read now, and ``changes/zone`` answering what changed since it.
 The pass itself is untouched. Before it, one ``zones/list`` reads each
 library's token; if every library has a token saved by the last complete
 pass and its feed since then holds nothing that touches files, the pass is
-skipped. Anything else -- a change, an unknown record type, an error, a
-missing or rejected token, a full pass more than a week ago -- runs the pass
-as before. The token saved is the one read *before* the pass, and only once
+skipped.
+
+A household library changes all day without touching a file: on-device
+analysis, favourites, views, a photo moved to Recently Deleted and back. When
+the last pass also wrote the photo index, each changed photo record is
+compared with it, and only a new photo, a photo gone from the listing, an
+edit added or removed, or a new capture date runs the pass. Without the
+index, any photo record does.
+
+Anything else -- an unknown record type, an error, a missing or rejected
+token, a full pass more than a week ago -- runs the pass as before. The token saved is the one read *before* the pass, and only once
 the pass succeeds, so a change made during a pass is seen by the next one.
 """
 
+import functools
 import time
 from typing import Any
 
-from src import config_parser, get_logger, web_signals
+from src import config_parser, get_logger, photo_path_utils, web_signals
+from src.shared_albums import photo_index
 
 LOGGER = get_logger()
 
@@ -26,7 +36,10 @@ FULL_PASS_EVERY_SECONDS = 7 * 24 * 3600
 
 # Record types that change on their own without touching any file this app
 # writes. Anything not listed here counts as a change.
-HARMLESS_RECORD_TYPES = frozenset({"CPLMemory", "CPLLibraryInfo"})
+HARMLESS_RECORD_TYPES = frozenset({"CPLMemory", "CPLLibraryInfo", "CPLPerson", "CPLSharedLibraryQuota"})
+
+# Set on a photo's record when it leaves the library listing.
+_GONE_FIELDS = ("isDeleted", "isExpunged", "isHidden", "trashReason")
 
 # Pages of the feed read before giving up and running the pass: a quiet
 # library answers in one.
@@ -56,7 +69,40 @@ def current_tokens(photos, libraries) -> dict[str, str] | None:
     return wanted if wanted and all(isinstance(t, str) and t for t in wanted.values()) else None
 
 
-def _quiet_since(photos, library: str, token: str) -> bool:
+def _value(fields: dict, name: str) -> Any:
+    return (fields.get(name) or {}).get("value")
+
+
+def _touches_files(record: dict, library: str, load_index) -> bool:
+    """Whether a changed record could change a file on disk; True when unsure.
+
+    ``load_index()`` gives the photo index, or None when there is none to trust.
+    """
+    kind = record.get("recordType")
+    if record.get("deleted"):
+        return True
+    if kind in HARMLESS_RECORD_TYPES:
+        return False
+    if kind not in ("CPLAsset", "CPLMaster") or (found := load_index()) is None:
+        return True
+    fields = record.get("fields") or {}
+    if kind == "CPLMaster":
+        known = found.by_asset(library, record.get("recordName"))
+        fingerprint = _value(fields, "resOriginalFingerprint")
+        return not known or any(e.fingerprint != fingerprint for e in known)
+    master = (_value(fields, "masterRef") or {}).get("recordName")
+    if master is None:
+        # The owner's private stub of a Shared Library photo: on-device analysis, no file.
+        return not _value(fields, "isSparsePrivateRecord")
+    known = found.by_asset(library, master)
+    if not known or any(_value(fields, name) for name in _GONE_FIELDS):
+        return True
+    edited = any(f"{prefix}Res" in fields for prefix in photo_path_utils._EDIT_RENDITION_PREFIXES)  # noqa: SLF001
+    taken = _value(fields, "assetDate")
+    return any(e.edited != edited or not isinstance(taken, int | float) or e.taken != int(taken / 1000) for e in known)
+
+
+def _quiet_since(photos, library: str, token: str, load_index) -> bool:
     """True when nothing that touches files changed in ``library`` since ``token``."""
     zone = {"zoneName": library}
     for _ in range(_MAX_PAGES):
@@ -65,9 +111,10 @@ def _quiet_since(photos, library: str, token: str) -> bool:
         if "serverErrorCode" in result:
             LOGGER.info(f"Photo change feed refused the saved token ({result['serverErrorCode']}), running a full pass")
             return False
-        changed = sorted({r.get("recordType") for r in result.get("records") or []} - HARMLESS_RECORD_TYPES, key=str)
+        records = result.get("records") or []
+        changed = sorted({str(r.get("recordType")) for r in records if _touches_files(r, library, load_index)})
         if changed:
-            LOGGER.info(f"Photos changed in iCloud since the last complete pass ({', '.join(map(str, changed))}), running it")
+            LOGGER.info(f"Photos changed in iCloud since the last complete pass ({', '.join(changed)}), running it")
             return False
         if not result.get("moreComing"):
             return True
@@ -87,11 +134,23 @@ def nothing_changed(photos, saved: Any, now: dict[str, str] | None) -> bool:
         return False
     if any(not tokens.get(library) for library in now):
         return False
+    load_index = functools.cache(lambda: _index_for(saved, list(now)))
     try:
-        return all(_quiet_since(photos, library, tokens[library]) for library in now)
+        return all(_quiet_since(photos, library, tokens[library], load_index) for library in now)
     except Exception as e:  # noqa: BLE001 - unsure means a full pass
         LOGGER.info(f"Photo change check failed, running a full pass: {e!s}")
         return False
+
+
+def _index_for(saved: dict, libraries: list[str]):
+    """The photo index, when the pass that saved these tokens wrote it for every library.
+
+    Only the primary account's pass writes it, so a member's check never reads it.
+    """
+    if saved.get("indexed") is not True or web_signals.ACCOUNT.get() is not None:
+        return None
+    index = photo_index.PhotoIndex.load(photo_index.default_path())
+    return index if index is not None and index.complete_for(set(libraries)) else None
 
 
 def skip_pass(config: dict, photos) -> bool:

@@ -152,6 +152,113 @@ class TestSkipPass(_OwnState):
             self.assertFalse(tokens.skip_pass(self.CONFIG, broken))
 
 
+def _asset(master="M1", **fields):
+    """A changed CPLAsset record; ``fields`` are raw values, wrapped as CloudKit does."""
+    values = {"masterRef": {"recordName": master}, "assetDate": 1_700_000_000_000, **fields}
+    wrapped = {k: {"value": v} for k, v in values.items() if v is not None}
+    return {"recordType": "CPLAsset", "recordName": f"A-{master}", "fields": wrapped}
+
+
+def _index(edited=False, fingerprint="fp", complete=("PrimarySync",)):
+    from src.shared_albums import photo_index
+
+    index = photo_index.PhotoIndex(photo_index.default_path())
+    index.add(
+        photo_index.Entry(
+            library="PrimarySync",
+            path="all/2023/11/IMG_1.HEIC",
+            taken=1_700_000_000,
+            stem="IMG_1",
+            kind="photo",
+            fingerprint=fingerprint,
+            pixels=1,
+            asset_id="M1",
+            edited=edited,
+        )
+    )
+    index.mark_complete(set(complete))
+    return index
+
+
+class TestTouchesFiles(unittest.TestCase):
+    """Which changed records could change a file, judged against the photo index."""
+
+    def touches(self, record, index=None):
+        return tokens._touches_files(record, "PrimarySync", lambda: _index() if index is None else index)
+
+    def test_a_change_that_touches_no_file(self):
+        self.assertFalse(self.touches(_asset(isFavorite=1, isHidden=0, trashReason=0)))
+        self.assertFalse(self.touches({"recordType": "CPLMaster", "recordName": "M1", "fields": {"resOriginalFingerprint": {"value": "fp"}}}))
+        stub = {"recordType": "CPLAsset", "fields": {"isSparsePrivateRecord": {"value": 1}, "people": {"value": []}}}
+        self.assertFalse(self.touches(stub))
+        for kind in ("CPLMemory", "CPLPerson", "CPLSharedLibraryQuota"):
+            self.assertFalse(self.touches({"recordType": kind}), kind)
+
+    def test_a_change_that_can_touch_a_file(self):
+        cases = {
+            "new photo": _asset(master="M2"),
+            "trashed": _asset(trashReason=1),
+            "hidden": _asset(isHidden=1),
+            "deleted": _asset(isDeleted=1),
+            "expunged": _asset(isExpunged=1),
+            "edit added": _asset(resJPEGFullRes={"size": 1}),
+            "new date": _asset(assetDate=1_700_003_600_000),
+            "no date": _asset(assetDate=None),
+            "stub without the flag": {"recordType": "CPLAsset", "fields": {}},
+            "new original": {"recordType": "CPLMaster", "recordName": "M2", "fields": {}},
+            "original replaced": {"recordType": "CPLMaster", "recordName": "M1", "fields": {"resOriginalFingerprint": {"value": "other"}}},
+            "record gone": {"recordType": "CPLMemory", "deleted": True},
+            "album change": {"recordType": "CPLContainerRelation"},
+            "unknown": {"recordType": None},
+        }
+        for name, record in cases.items():
+            self.assertTrue(self.touches(record), name)
+
+    def test_an_edit_removed_touches_a_file(self):
+        self.assertTrue(self.touches(_asset(), index=_index(edited=True)))
+        self.assertFalse(self.touches(_asset(resVidFullRes={"size": 1}), index=_index(edited=True)))
+
+    def test_without_the_index_any_photo_record_counts(self):
+        self.assertTrue(tokens._touches_files(_asset(isFavorite=1), "PrimarySync", lambda: None))
+        self.assertFalse(tokens._touches_files({"recordType": "CPLMemory"}, "PrimarySync", lambda: None))
+
+
+class TestSkipWithTheIndex(_OwnState):
+    """A busy household feed still skips when nothing in it touches a file."""
+
+    CONFIG = {"photos": {}}
+
+    def _photos(self, *records):
+        return _Photos(feeds={"PrimarySync": [_Reply({"zones": [{"records": list(records), "moreComing": False}]})]})
+
+    def test_skips_when_the_pass_that_saved_the_tokens_wrote_the_index(self):
+        _index().save()
+        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, indexed=True)
+        self.assertTrue(tokens.skip_pass(self.CONFIG, self._photos(_asset(isFavorite=1))))
+        self.assertFalse(tokens.skip_pass(self.CONFIG, self._photos(_asset(trashReason=1))))
+
+    def test_runs_the_pass_when_the_index_cannot_vouch(self):
+        favourite = _asset(isFavorite=1)
+        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, indexed=True)
+        self.assertFalse(tokens.skip_pass(self.CONFIG, self._photos(favourite)), "no index file")
+        _index(complete=()).save()
+        self.assertFalse(tokens.skip_pass(self.CONFIG, self._photos(favourite)), "library not complete")
+        _index().save()
+        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, indexed=False)
+        self.assertFalse(tokens.skip_pass(self.CONFIG, self._photos(favourite)), "another pass wrote it")
+
+    def test_a_member_never_reads_the_primary_index(self):
+        _index().save()
+        with web_signals.as_account("member"):
+            web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, indexed=True)
+            self.assertFalse(tokens.skip_pass(self.CONFIG, self._photos(_asset(isFavorite=1))))
+
+    def test_a_quiet_feed_never_loads_the_index(self):
+        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, indexed=True)
+        with patch.object(tokens.photo_index.PhotoIndex, "load", side_effect=AssertionError("loaded")):
+            self.assertTrue(tokens.skip_pass(self.CONFIG, self._photos({"recordType": "CPLMemory"})))
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -184,6 +291,11 @@ class TestTheTokensAreSavedOnlyAfterACleanPass(_OwnState):
         saved = self._run()
         self.assertEqual(saved["tokens"], {"PrimarySync": "t-before"})
         self.assertGreater(saved["full_at"], 0)
+
+    def test_says_whether_the_pass_wrote_the_index(self):
+        self.assertFalse(self._run()["indexed"])
+        with patch.object(tokens.config_parser, "get_photos_shared_albums", return_value={}):
+            self.assertTrue(self._run()["indexed"])
 
     def test_a_failed_download_saves_nothing(self):
         self.assertIsNone(self._run(albums_result=(1, 2)))
