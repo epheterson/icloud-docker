@@ -378,6 +378,13 @@ class TestSymlinkedPhotosRoot:
 class TestHeldCleanupReachesTheDashboard:
     """A cleanup the delete limit refuses is recorded, and cleared once one goes through."""
 
+    @pytest.fixture(autouse=True)
+    def _own_state(self, tmp_path_factory):
+        from src import web_signals
+
+        with patch.object(web_signals, "_config_dir", return_value=str(tmp_path_factory.mktemp("state"))):
+            yield
+
     def test_refusal_is_recorded_then_cleared(self, tmp_path):
         from src import web_signals
 
