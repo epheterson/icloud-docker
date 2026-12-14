@@ -159,6 +159,12 @@ def _resume(account: accounts.Account, member: dict):
     if getattr(api, "requires_2fa", False):
         _status("needs_sign_in", "Apple wants the 6-digit code again. Sign in again.")
         return None
+    # Keep the member's session and trust young, as the main account's are,
+    # so a member never has to sign in again by hand.
+    from src.sync import _maybe_refresh_trust, _maybe_renew_session
+
+    _maybe_renew_session(api)
+    _maybe_refresh_trust(member, api)
     return api
 
 

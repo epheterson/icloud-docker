@@ -1,4 +1,4 @@
-icloudpy @ git+https://github.com/epheterson/icloudpy@ce228b12e2fcab69ea1d7b4ad5f0dd49d1dfdc46
+icloudpy @ git+https://github.com/epheterson/icloudpy@7fe1195e1df71b390eedb12913367913331940ef
 ruamel.yaml==0.19.1
 python-magic==0.4.27
 requests~=2.34.2

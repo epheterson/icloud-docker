@@ -187,6 +187,17 @@ class TestMemberThread(_Dirs):
         self._run(api)
         self.assertIn("6-digit", self._member_state()["detail"])
 
+    def test_resumed_member_keeps_session_and_trust_young(self):
+        self._sign_in()
+        api = _fake_api([])
+        with (
+            patch("src.sync._maybe_renew_session") as renew,
+            patch("src.sync._maybe_refresh_trust") as refresh,
+        ):
+            self._run(api)
+        renew.assert_called_once_with(api)
+        self.assertIs(refresh.call_args.args[1], api)
+
     def test_missing_mount_marker(self):
         self._sign_in()
         os.unlink(os.path.join(self.root, "photos", ".mounted"))
