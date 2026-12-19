@@ -23,6 +23,7 @@ the pass succeeds, so a change made during a pass is seen by the next one.
 
 import functools
 import time
+from collections import Counter
 from typing import Any
 
 from src import config_parser, get_logger, photo_path_utils, web_signals
@@ -73,33 +74,45 @@ def _value(fields: dict, name: str) -> Any:
     return (fields.get(name) or {}).get("value")
 
 
-def _touches_files(record: dict, library: str, load_index) -> bool:
-    """Whether a changed record could change a file on disk; True when unsure.
+def _touches_files(record: dict, library: str, load_index) -> str:
+    """Why a changed record could change a file on disk, or "" when it can't.
 
-    ``load_index()`` gives the photo index, or None when there is none to trust.
+    Unsure counts as a change. ``load_index()`` gives the photo index, or None
+    when there is none to trust. The reason goes in the log, so a pass that
+    runs every time shows whether photos really changed or the check couldn't tell.
     """
     kind = record.get("recordType")
     if record.get("deleted"):
-        return True
+        return "deleted"
     if kind in HARMLESS_RECORD_TYPES:
-        return False
-    if kind not in ("CPLAsset", "CPLMaster") or (found := load_index()) is None:
-        return True
+        return ""
+    if kind not in ("CPLAsset", "CPLMaster"):
+        return f"other {kind}"
+    if (found := load_index()) is None:
+        return "no index"
     fields = record.get("fields") or {}
     if kind == "CPLMaster":
         known = found.by_asset(library, record.get("recordName"))
+        if not known:
+            return "new photo"
         fingerprint = _value(fields, "resOriginalFingerprint")
-        return not known or any(e.fingerprint != fingerprint for e in known)
+        return "new original" if any(e.fingerprint != fingerprint for e in known) else ""
     master = (_value(fields, "masterRef") or {}).get("recordName")
     if master is None:
         # The owner's private stub of a Shared Library photo: on-device analysis, no file.
-        return not _value(fields, "isSparsePrivateRecord")
+        return "" if _value(fields, "isSparsePrivateRecord") else "no original"
     known = found.by_asset(library, master)
-    if not known or any(_value(fields, name) for name in _GONE_FIELDS):
-        return True
+    if not known:
+        return "new photo"
+    if any(_value(fields, name) for name in _GONE_FIELDS):
+        return "removed"
     edited = any(f"{prefix}Res" in fields for prefix in photo_path_utils._EDIT_RENDITION_PREFIXES)  # noqa: SLF001
     taken = _value(fields, "assetDate")
-    return any(e.edited != edited or not isinstance(taken, int | float) or e.taken != int(taken / 1000) for e in known)
+    if any(e.edited != edited for e in known):
+        return "edit"
+    if not isinstance(taken, int | float) or any(e.taken != int(taken / 1000) for e in known):
+        return "capture date"
+    return ""
 
 
 def _quiet_since(photos, library: str, token: str, load_index) -> bool:
@@ -112,9 +125,10 @@ def _quiet_since(photos, library: str, token: str, load_index) -> bool:
             LOGGER.info(f"Photo change feed refused the saved token ({result['serverErrorCode']}), running a full pass")
             return False
         records = result.get("records") or []
-        changed = sorted({str(r.get("recordType")) for r in records if _touches_files(r, library, load_index)})
-        if changed:
-            LOGGER.info(f"Photos changed in iCloud since the last complete pass ({', '.join(changed)}), running it")
+        reasons = Counter(why for r in records if (why := _touches_files(r, library, load_index)))
+        if reasons:
+            summary = ", ".join(f"{n} {why}" for why, n in reasons.most_common())
+            LOGGER.info(f"Photos changed in iCloud since the last complete pass ({summary}), running it")
             return False
         if not result.get("moreComing"):
             return True

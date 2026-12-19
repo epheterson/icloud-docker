@@ -102,7 +102,7 @@ class TestNothingChanged(unittest.TestCase):
         photos = _Photos(feeds={"PrimarySync": [_page(["CPLMemory", "CPLMaster", "CPLAsset", "CPLAsset"])]})
         with self.assertLogs(tokens.LOGGER, level="INFO") as logs:
             self.assertFalse(tokens.nothing_changed(photos, _saved(), self.NOW))
-        self.assertIn("(CPLAsset, CPLMaster), running it", logs.output[0])
+        self.assertIn("(3 no index), running it", logs.output[0])
 
     def test_a_refused_token_an_error_or_an_endless_feed_runs_the_pass(self):
         refused = _Photos(feeds={"PrimarySync": [_page(error="BAD_REQUEST")]})
@@ -213,6 +213,21 @@ class TestTouchesFiles(unittest.TestCase):
         }
         for name, record in cases.items():
             self.assertTrue(self.touches(record), name)
+
+    def test_each_change_names_its_reason(self):
+        cases = {
+            "new photo": _asset(master="M2"),
+            "removed": _asset(trashReason=1),
+            "edit": _asset(resJPEGFullRes={"size": 1}),
+            "capture date": _asset(assetDate=None),
+            "no original": {"recordType": "CPLAsset", "fields": {}},
+            "new original": {"recordType": "CPLMaster", "recordName": "M1", "fields": {"resOriginalFingerprint": {"value": "other"}}},
+            "deleted": {"recordType": "CPLMemory", "deleted": True},
+            "other CPLContainerRelation": {"recordType": "CPLContainerRelation"},
+        }
+        for why, record in cases.items():
+            self.assertEqual(self.touches(record), why)
+        self.assertEqual(tokens._touches_files(_asset(isFavorite=1), "PrimarySync", lambda: None), "no index")
 
     def test_an_edit_removed_touches_a_file(self):
         self.assertTrue(self.touches(_asset(), index=_index(edited=True)))
