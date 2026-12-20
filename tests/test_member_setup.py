@@ -30,6 +30,13 @@ class TestMemberConfig(_Dirs):
         self.assertEqual(config["app"]["credentials"]["username"], MAIN)
         self.assertEqual(config["photos"]["filters"]["albums"], ["Trip"])
 
+    def test_a_member_never_writes_the_photo_index(self):
+        config = _config(self.root)
+        config["photos"]["shared_albums"] = True
+        member = accounts.member_config(config, accounts.Account("member", MEMBER))
+        self.assertNotIn("shared_albums", member["photos"])
+        self.assertTrue(config["photos"]["shared_albums"])
+
     def test_overrides_and_ignored_keys(self):
         entry = {
             "id": "member",

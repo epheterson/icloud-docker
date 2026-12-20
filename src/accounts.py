@@ -230,6 +230,10 @@ def member_config(config: dict, account: Account) -> dict:
     photos["all_albums"] = False
     photos["library_destinations"] = {"PrimarySync": account.id}
     photos["remove_obsolete"] = False
+    # Shared Albums are the main account's step. Without this a member's pass
+    # would also write the photo index, over the main account's, which the main
+    # account's change check and album step read.
+    photos.pop("shared_albums", None)
     overrides = _entry(config, account.id).get("photos")
     for key, value in (overrides if isinstance(overrides, dict) else {}).items():
         if key in MEMBER_PHOTO_KEYS:
