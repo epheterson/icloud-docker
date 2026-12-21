@@ -530,7 +530,7 @@ _MEMBER_LABELS = {
     "syncing": "backing up now",
     "ok": "backed up",
     "blocked": "not syncing",
-    "error": "last pass failed",
+    "error": "last backup failed",
 }
 
 

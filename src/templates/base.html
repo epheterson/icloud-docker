@@ -165,6 +165,11 @@
       .status-text { flex-basis: 100%; }
       .status-actions { margin-left: 0; width: 100%; }
       .status-cta, .btn { flex: 1; }
+      /* Thumb-sized targets: Apple's 44pt minimum, not the desktop 32-40px. */
+      .btn, .btn-small, .status-cta { min-height: 44px; }
+      .nav a { display: inline-flex; align-items: center; min-height: 44px; }
+      .brand { display: inline-flex; align-items: center; min-height: 44px; }
+      summary { padding: 10px 0; }
       .card { padding: 20px; }
       .kv { grid-template-columns: 1fr; gap: 2px; }
       .kv dt { font-size: 12px; margin-top: 8px; }

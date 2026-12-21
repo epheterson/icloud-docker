@@ -655,7 +655,7 @@ class TestTheSignInPageSaysWhatItIs(unittest.TestCase):
 
     def test_after_signing_in(self):
         self.assertIn("Sam is signed in", self._render("done"))
-        self.assertIn("once you've checked the report", self._render("done", review_first=True))
+        self.assertIn("once the first report has been checked", self._render("done", review_first=True))
         self.assertIn("starts in a few minutes", self._render("done"))
         self.assertIn("has expired", self._render("invalid"))
 
@@ -677,7 +677,7 @@ class TestTheSignInPageSaysWhatItIs(unittest.TestCase):
                 what="photos and iCloud Drive files",
                 csrf_token="x",
             )
-        self.assertIn("their iCloud photos and iCloud Drive files", html)
+        self.assertIn("the iCloud photos and iCloud Drive files for this Apple ID", html)
 
     def test_whether_a_review_comes_first(self):
         member = accounts.Account("member", "m@example.com")

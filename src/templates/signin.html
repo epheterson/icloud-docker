@@ -16,34 +16,36 @@
   .signin .msg.ok { background: var(--field); color: var(--text-secondary); }
   .signin .msg a { color: inherit; text-decoration: underline; }
   .signin .fine { font-size: 13px; color: var(--text-tertiary); margin: 14px 0 0; }
-  .signin-out { max-width: 440px; margin-top: 16px; font-size: 14px; }
-  .signin-out a { color: var(--text-secondary); }
+  .signin-out { max-width: 440px; margin-top: 4px; font-size: 14px; }
+  .signin-out a { color: var(--text-secondary); display: inline-block; padding: 14px 0; min-height: 44px; }
+  .signin .msg a { display: inline-block; padding: 6px 0; }
+  .signin input.code::placeholder { font-size: 15px; letter-spacing: 0; }
 </style>
 {% endblock %}
 {% block content %}
 {% if state == 'invalid' %}
 <h1 class="page-title">This sign-in has expired</h1>
-<p class="page-sub">Start again from the person's page. A sign-in stops working after 30 minutes.</p>
-<a class="btn" href="/">Back to the dashboard</a>
+<p class="page-sub">This page stopped working after 30 minutes. Go back and tap Sign in to start again.</p>
+<a class="btn" href="/">Go back</a>
 {% elif state == 'done' %}
 <h1 class="page-title">{{ name or "They" }} {{ "is" if name else "are" }} signed in</h1>
-<p class="page-sub">{% if review_first %}Their backup starts once you've checked the report.{% else %}Their backup starts in a few minutes.{% endif %} The password wasn't saved.</p>
+<p class="page-sub">{% if review_first %}The backup starts once the first report has been checked.{% else %}The backup starts in a few minutes.{% endif %} The password wasn't saved.</p>
 <a class="btn btn-primary" href="{{ (back_to ~ '?signed_in=1') if back_to else '/' }}">See the backup</a>
 
 {% else %}
 <h1 class="page-title">Sign in{% if name %} as {{ name }}{% endif %}</h1>
-<p class="page-sub">Backs up their iCloud {{ what or "photos" }}.</p>
+<p class="page-sub">Backs up the iCloud {{ what or "photos" }} for this Apple ID.</p>
 <div class="card signin">
   {% if state == 'code' %}
-  <p>Apple sent a 6-digit code to their iPhone, iPad or Mac. Tap Allow there, then enter the code.</p>
+  <p>Apple sent a 6-digit code to the iPhone, iPad or Mac signed in to this Apple ID. Tap Allow there, then type the code below.</p>
   {% else %}
-  <p>The password goes to Apple and isn't saved here. Nothing in their iCloud is changed.</p>
+  <p>The password goes to Apple and isn't saved here. Nothing in iCloud is changed.</p>
   {% endif %}
   {% if message %}<div class="msg {{ kind or 'err' }}">{{ message }}{% if refused %} Check the details at <a href="https://www.icloud.com" target="_blank" rel="noopener">icloud.com</a> or <a href="https://iforgot.apple.com" target="_blank" rel="noopener">reset the password</a>, then try again.{% endif %}</div>{% endif %}
   {% if state == 'code' %}
   <form method="post" action="{{ url_for('signin.submit_code') }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <input type="text" name="code" class="code" inputmode="numeric" pattern="[0-9 ]*" autocomplete="one-time-code" maxlength="7" required autofocus aria-label="6-digit code">
+    <input type="text" name="code" class="code" inputmode="numeric" pattern="[0-9 ]*" autocomplete="one-time-code" maxlength="7" required autofocus aria-label="6-digit code" placeholder="6-digit code">
     <button type="submit" class="btn btn-primary" data-busy="Checking…">Continue</button>
   </form>
   <form method="post" action="{{ url_for('signin.resend') }}">
