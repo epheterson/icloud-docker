@@ -198,6 +198,27 @@ class TestMemberThread(_Dirs):
         renew.assert_called_once_with(api)
         self.assertIs(refresh.call_args.args[1], api)
 
+    def test_a_members_expiry_is_recorded_and_the_warning_names_them(self):
+        self._sign_in()
+        soon = datetime.datetime.now(tz=datetime.UTC) + datetime.timedelta(days=3, hours=1)
+        with (
+            patch("src.sync._maybe_renew_session"),
+            patch("src.sync._maybe_refresh_trust"),
+            patch("src.sync._read_trust_cookie_expiry", return_value=soon),
+            patch("src.sync._resolve_dashboard_url", return_value="https://nas.example/"),
+            patch("src.notify._send_telegram_no_throttle", return_value=False),
+            patch("src.notify.notify_telegram", return_value=None) as telegram,
+        ):
+            self._run(_fake_api([]))
+            self._run(_fake_api([]))
+        with web_signals.as_account("member"):
+            self.assertEqual(web_signals.get_trust_state()["expires_at"], soon.isoformat())
+        self.assertEqual(web_signals.get_trust_state(), {})  # the main account's is untouched
+        telegram.assert_called_once()
+        message = telegram.call_args.kwargs["message"]
+        self.assertIn("'s iCloud login expires in 3 days", message)
+        self.assertIn("https://nas.example/household/member", message)
+
     def test_missing_mount_marker(self):
         self._sign_in()
         os.unlink(os.path.join(self.root, "photos", ".mounted"))

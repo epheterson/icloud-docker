@@ -571,6 +571,7 @@ def _member_backup(account_id: str, config: dict | None = None) -> dict[str, Any
         member = web_signals.get_member()
         photos = web_signals.get_sync_state("photos")
         drive = web_signals.get_sync_state("drive")
+        expires_at = web_signals.get_trust_state().get("expires_at")
     status = member.get("status") or "waiting"
     if photos.get("running_since") or drive.get("running_since"):
         status = "syncing"
@@ -581,6 +582,7 @@ def _member_backup(account_id: str, config: dict | None = None) -> dict[str, Any
         "status": status,
         "label": _MEMBER_LABELS.get(status, "waiting for the first pass"),
         "detail": member.get("detail"),
+        "sign_in_expires_at": expires_at,
         "progress": _member_progress(status, member, photos, drive),
         "report": member.get("report") if isinstance(member.get("report"), dict) else None,
         "approved": bool(member.get("approved")),

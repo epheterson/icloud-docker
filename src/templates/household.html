@@ -59,7 +59,7 @@
 
 <div class="card" style="max-width: 640px;">
   {% if session_saved %}<p style="margin: 0;"><strong>Sign-in</strong></p>
-  <dl class="rows"><div><dt>Apple ID</dt><dd style="overflow-wrap: anywhere;">{{ account.username }}</dd></div></dl>
+  <dl class="rows"><div><dt>Apple ID</dt><dd style="overflow-wrap: anywhere;">{{ account.username }}</dd></div>{% if backup.sign_in_expires_at and backup.status != 'needs_sign_in' %}<div><dt>Good until</dt><dd>{{ backup.sign_in_expires_at[:10] }}</dd></div>{% endif %}</dl>
   {% endif %}
   <div class="btn-pair"{% if not session_saved %} style="margin-top: 0;"{% endif %}>
     <form action="/household/{{ account.id }}/sign-in" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="btn {{ 'btn-primary' if not session_saved or backup.status == 'needs_sign_in' }}">{{ 'Sign in again' if session_saved else 'Sign in as ' ~ account.label }}</button></form>

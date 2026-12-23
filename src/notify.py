@@ -93,6 +93,7 @@ def _create_trust_expiring_message(
     username: str,
     days_remaining: int,
     dashboard_url: str | None = None,
+    member: str | None = None,
 ) -> tuple[str, str]:
     """
     Create the trust-expiring notification message and subject.
@@ -107,6 +108,8 @@ def _create_trust_expiring_message(
         dashboard_url: Web UI URL (optional). When provided, the message
             tells the user to tap the URL to refresh trust without
             retyping their password.
+        member: A household member's name, when it is their login. They
+            sign in again on their page, so the message says that.
 
     Returns:
         Tuple of (message, subject)
@@ -116,7 +119,9 @@ def _create_trust_expiring_message(
         if days_remaining <= 0
         else f"in {days_remaining} day{'s' if days_remaining != 1 else ''}"
     )
-    if dashboard_url:
+    if member:
+        message = f"icloud-docker: {member}'s iCloud login expires {horizon}, sign in again at {dashboard_url or 'their page on the dashboard'}"
+    elif dashboard_url:
         message = (
             f"icloud-docker: iCloud login expires {horizon}, refresh at {dashboard_url}"
         )
@@ -565,6 +570,7 @@ def send_trust_expiring(
     last_send=None,
     dry_run=False,
     dashboard_url=None,
+    member=None,
 ):
     """Send trust-expiring notification to all configured services.
 
@@ -585,6 +591,7 @@ def send_trust_expiring(
             URL (web UI dashboard) instead of the docker-exec
             instruction. Caller resolves from ``app.web_ui.public_url``
             (or the host:port fallback) when web UI is enabled.
+        member: A household member's name, when it is their login.
 
     Returns:
         Timestamp when notifications were sent, or None if all failed.
@@ -593,6 +600,7 @@ def send_trust_expiring(
         username,
         days_remaining,
         dashboard_url=dashboard_url,
+        member=member,
     )
     telegram_sent = notify_telegram(
         config=config,

@@ -349,7 +349,7 @@ def _maybe_refresh_trust(config, api) -> None:
         LOGGER.warning(f"trust refresh failed: {e!s}")
 
 
-def _maybe_warn_trust_expiring(config, api, username: str) -> None:
+def _maybe_warn_trust_expiring(config, api, username: str, account=None) -> None:
     """Fire the trust-expiring notification once when crossing threshold.
 
     Reads the live trust cookie expiry, compares against
@@ -361,6 +361,9 @@ def _maybe_warn_trust_expiring(config, api, username: str) -> None:
     refreshes the trust cookie (new expires_at), the stored
     ``warned_for_expires_at`` no longer matches and warning eligibility
     rearms automatically -- no manual reset needed.
+
+    ``account`` is the household member being checked, None for the main
+    account: the warning then names them and links to their own page.
 
     Best-effort: any exception is logged and swallowed so a notification
     bug never breaks the sync loop.
@@ -391,11 +394,15 @@ def _maybe_warn_trust_expiring(config, api, username: str) -> None:
             return
         if prior.get("warned_for_expires_at") == expires_at_iso:
             return  # already warned for this cookie value
+        url = _resolve_dashboard_url(config)
+        if url and account:
+            url = f"{url.rstrip('/')}/household/{account.id}"
         notify.send_trust_expiring(
             config=config,
             username=username,
             days_remaining=days_remaining,
-            dashboard_url=_resolve_dashboard_url(config),
+            dashboard_url=url,
+            member=account.label if account else None,
         )
         web_signals.record_trust_state(
             expires_at_iso=expires_at_iso,

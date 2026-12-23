@@ -161,10 +161,11 @@ def _resume(account: accounts.Account, member: dict):
         return None
     # Keep the member's session and trust young, as the main account's are,
     # so a member never has to sign in again by hand.
-    from src.sync import _maybe_refresh_trust, _maybe_renew_session
+    from src.sync import _maybe_refresh_trust, _maybe_renew_session, _maybe_warn_trust_expiring
 
     _maybe_renew_session(api)
     _maybe_refresh_trust(member, api)
+    _maybe_warn_trust_expiring(member, api, account.username, account=account)
     return api
 
 

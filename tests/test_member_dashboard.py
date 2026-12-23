@@ -43,6 +43,15 @@ class TestDashboard(_Dirs):
         self._set(report="junk")
         self.assertIsNone(web._member_backup("member")["report"])  # noqa: SLF001
 
+    def test_sign_in_expiry_is_in_the_api_and_on_the_page(self):
+        with web_signals.as_account("member"):
+            web_signals.record_trust_state(expires_at_iso="2027-01-13T22:35:00+00:00")
+        entry = self.client.get("/api/status").get_json()["household"][0]
+        self.assertEqual(entry["backup"]["sign_in_expires_at"], "2027-01-13T22:35:00+00:00")
+        self.assertIn("2027-01-13", self.client.get("/household/member").get_data(as_text=True))
+        self._set(status="needs_sign_in")
+        self.assertNotIn("2027-01-13", self.client.get("/household/member").get_data(as_text=True))
+
     def test_progress_while_checking_and_backing_up(self):
         def progress():
             return web._member_backup("member")["progress"]  # noqa: SLF001
