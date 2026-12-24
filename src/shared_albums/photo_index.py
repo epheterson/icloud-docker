@@ -17,7 +17,7 @@ import contextvars
 import json
 import os
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
 from src import get_logger
@@ -56,6 +56,7 @@ class Entry:
         variant: Which file this is: ``original`` or ``live_video`` (a Live Photo's video)
         asset_id: The library asset's id (its master record name); a Live Photo's video carries its still's
         edited: The library photo has an edit, so its original is not what an album shows
+        favorite: Hearted in iCloud; None when the pass that wrote this did not look
     """
 
     library: str
@@ -68,6 +69,7 @@ class Entry:
     variant: str = ORIGINAL
     asset_id: str = ""
     edited: bool = False
+    favorite: bool | None = None
 
 
 class PhotoIndex:
@@ -84,13 +86,38 @@ class PhotoIndex:
     def add(self, entry: Entry) -> None:
         """Record one library file. Adding the same library and path again is a no-op."""
         found = self._by_second.setdefault(entry.taken, [])
-        if any(e.library == entry.library and e.path == entry.path for e in found):
-            return
+        for known in found:
+            if known.library == entry.library and known.path == entry.path:
+                # The same file listed twice: a heart on either copy counts.
+                if entry.favorite and not known.favorite:
+                    self._replace(known, replace(known, favorite=True))
+                return
         found.append(entry)
         if entry.fingerprint:
             self._by_fingerprint.setdefault(entry.fingerprint, []).append(entry)
         if entry.asset_id:
             self._by_asset.setdefault((entry.library, entry.asset_id), []).append(entry)
+
+    def _replace(self, old: Entry, new: Entry) -> None:
+        for found in (
+            self._by_second[old.taken],
+            self._by_fingerprint.get(old.fingerprint, []),
+            self._by_asset.get((old.library, old.asset_id), []),
+        ):
+            found[:] = [new if e is old else e for e in found]
+
+    def hearts(self, library_prefix: str) -> dict[str, tuple[str, bool]]:
+        """Each photo's path and whether it is hearted, by id.
+
+        Only libraries whose name starts with ``library_prefix`` and whose last pass
+        was complete, and only photos whose heart that pass read.
+        """
+        hearts: dict[str, tuple[str, bool]] = {}
+        for (library, asset_id), found in self._by_asset.items():
+            read = [e for e in found if e.variant == ORIGINAL and e.favorite is not None]
+            if read and library in self._complete and library.startswith(library_prefix):
+                hearts[asset_id] = (read[0].path, any(e.favorite for e in read))
+        return hearts
 
     def by_asset(self, library: str, asset_id: str) -> list[Entry]:
         """Entries of one library asset (its original, and a Live Photo's video)."""
@@ -142,6 +169,11 @@ def default_path() -> str:
     return state_file_path(INDEX_FILENAME)
 
 
+def is_hearted(asset_record: dict) -> bool:
+    """Whether an iCloud asset record is a favorite."""
+    return bool(((asset_record.get("fields") or {}).get("isFavorite") or {}).get("value"))
+
+
 def _pixels(photo) -> int:
     """Width times height of the original, 0 when iCloud does not say."""
     try:
@@ -158,15 +190,17 @@ class Recorder:
     because then the index cannot vouch for the completeness of any library.
     """
 
-    def __init__(self, index: PhotoIndex, root: str | None = None):
+    def __init__(self, index: PhotoIndex, root: str | None = None, hearts: bool = False):
         """Create a recorder.
 
         Args:
             index: Index to fill
             root: Photos destination; recorded paths are stored relative to it
+            hearts: Record which photos are favorites, for ``photos.immich_hearts``
         """
         self.index = index
         self.root = root
+        self.hearts = hearts
         self.library: str | None = None
         self.failed = False
         self._lock = threading.Lock()
@@ -213,6 +247,7 @@ class Recorder:
                 variant=LIVE_VIDEO if live else file_size,
                 asset_id=photo.id,
                 edited=photo_has_edit(photo),
+                favorite=is_hearted(photo._asset_record) if self.hearts else None,  # noqa: SLF001
             )
             with self._lock:
                 self.index.add(entry)

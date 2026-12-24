@@ -11,7 +11,15 @@ import os
 import requests
 from icloudpy import exceptions
 
-from src import config_parser, configure_icloudpy_logging, get_logger, photo_change_tokens, recycle_bin, web_signals
+from src import (
+    config_parser,
+    configure_icloudpy_logging,
+    get_logger,
+    immich_hearts,
+    photo_change_tokens,
+    recycle_bin,
+    web_signals,
+)
 from src.album_sync_orchestrator import sync_album_photos
 from src.download_report import log_download_summary, reset_download_report
 from src.hardlink_registry import create_hardlink_registry
@@ -438,10 +446,12 @@ def sync_photos(config, photos):
         Tuple of (total_successful, total_failed) download counts
     """
     recorder = None
-    if config_parser.get_photos_shared_albums(config=config) is not None:
+    hearts = immich_hearts.settings(config) is not None
+    if hearts or config_parser.get_photos_shared_albums(config=config) is not None:
         recorder = photo_index.Recorder(
             photo_index.PhotoIndex(photo_index.default_path()),
             root=config_parser.prepare_photos_destination(config=config),
+            hearts=hearts,
         )
     with photo_index.recording(recorder):
         return _sync_photos(config, photos, recorder)

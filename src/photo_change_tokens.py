@@ -26,7 +26,7 @@ import time
 from collections import Counter
 from typing import Any
 
-from src import config_parser, get_logger, photo_path_utils, web_signals
+from src import config_parser, get_logger, immich_hearts, photo_path_utils, web_signals
 from src.shared_albums import photo_index
 
 LOGGER = get_logger()
@@ -112,6 +112,11 @@ def _touches_files(record: dict, library: str, load_index) -> str:
         return "edit"
     if not isinstance(taken, int | float) or any(e.taken != int(taken / 1000) for e in known):
         return "capture date"
+    hearted = photo_index.is_hearted(record)
+    if library.startswith(immich_hearts.SHARED_LIBRARY_PREFIX) and any(
+        e.favorite is not None and e.favorite != hearted for e in known if e.variant == photo_index.ORIGINAL
+    ):
+        return "heart"
     return ""
 
 

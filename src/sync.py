@@ -951,6 +951,7 @@ def _perform_photos_sync(config, api, sync_state: SyncState, photos_sync_interva
             _publish_running("photos", True)
             try:
                 _perform_shared_albums(config, api, destination_path)
+                _perform_immich_hearts(config)
             finally:
                 _publish_running("photos", False)
             sync_state.photos_time_remaining = photos_sync_interval
@@ -1039,6 +1040,7 @@ def _perform_photos_sync(config, api, sync_state: SyncState, photos_sync_interva
         _publish_running("photos", True)
         try:
             _perform_shared_albums(config, api, destination_path)
+            _perform_immich_hearts(config)
         finally:
             _publish_running("photos", False)
 
@@ -1062,6 +1064,16 @@ def _perform_shared_albums(config, api, photos_destination: str) -> None:
     except Exception as e:  # noqa: BLE001 - the photo pass must not fail because of this step
         LOGGER.warning(f"Shared Albums could not run this cycle ({type(e).__name__}); it will try again next cycle.")
         _publish_shared_albums_problem("failed")
+
+
+def _perform_immich_hearts(config) -> None:
+    """Carry hearts into Immich when ``photos.immich_hearts`` is on. Never fails the photo pass."""
+    try:
+        from src.immich_hearts import sync_hearts
+
+        sync_hearts(config)
+    except Exception as e:  # noqa: BLE001 - the photo pass must not fail because of this step
+        LOGGER.warning(f"Immich hearts could not run this cycle ({type(e).__name__}); it will try again next cycle.")
 
 
 def _publish_shared_albums_problem(problem: str) -> None:
