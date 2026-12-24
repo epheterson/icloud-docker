@@ -208,12 +208,14 @@ def _adjusted_name_suffix(photo, file_size: str) -> str:
     plus a JPEG edit already have distinct filenames and need no marker, but
     ``.JPG`` and ``.jpeg`` are one container and do.
     """
-    if not (_ADJUSTED_SUFFIX and file_size == "full"):
-        return ""
+    if not (_ADJUSTED_SUFFIX and file_size == "full") or _PRESERVE_ORIGINALS_AS_BAK:
+        return ""  # the original steps aside as .original.bak, so the edit has the plain name
     original_extension = get_photo_name_and_extension(photo, "original")[1]
     edit_extension = get_photo_name_and_extension(photo, file_size)[1]
     return "-adjusted" if _same_image_container(original_extension, edit_extension) else ""
 
+
+ORIGINAL_BAK = ".original.bak"
 
 _TEMPLATE_TOKEN_RE = re.compile(r"\$\{([^}]+)\}")
 _DEFAULT_FILENAME_FORMAT = "metadata"
@@ -370,6 +372,11 @@ def generate_photo_filename_with_metadata(
 
     if filename_format == "simple":
         name = f"{name}{_adjusted_name_suffix(photo, file_size)}"
+        if _PRESERVE_ORIGINALS_AS_BAK and file_size == "full":
+            # The edit takes over the original's own name when the format is the same.
+            original_extension = get_photo_name_and_extension(photo, "original")[1]
+            if _same_image_container(original_extension, extension):
+                extension = original_extension
         result = name if extension == "" else f"{name}.{extension}"
     else:
         photo_id_encoded = base64.urlsafe_b64encode(record_id.encode()).decode()
@@ -382,7 +389,7 @@ def generate_photo_filename_with_metadata(
     # both filename_format modes — simple+bak yields IMG_1234.HEIC.original.bak,
     # metadata+bak yields IMG_1234__original__<id>.HEIC.original.bak.
     if _PRESERVE_ORIGINALS_AS_BAK and file_size == "original" and photo_has_edit(photo):
-        result = f"{result}.original.bak"
+        result = f"{result}{ORIGINAL_BAK}"
 
     return result
 

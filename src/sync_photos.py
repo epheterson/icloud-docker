@@ -415,10 +415,11 @@ def apply_naming_settings(config) -> dict:
     from src.photo_download_manager import set_fallback_to_original
     from src.photo_path_utils import set_adjusted_suffix, set_preserve_originals_as_bak
 
-    set_preserve_originals_as_bak(
-        config_parser.get_photos_preserve_originals_as_bak(config=config)
-        and "full" in file_sizes,
-    )
+    hide_originals = config_parser.get_photos_preserve_originals_as_bak(config=config) and "full" in file_sizes
+    set_preserve_originals_as_bak(hide_originals)
+    if hide_originals:
+        # The original first: it has to give up its name before the edit takes it.
+        file_sizes.sort(key=lambda size: size != "original")
     # With both the original and the edit requested, a plain filename can
     # resolve the two versions to one path; mark the edit so one cannot
     # overwrite the other.

@@ -6,7 +6,7 @@ file reads. It is written only when ``photos.shared_albums`` is on; when it is
 off there is no recorder and the photo pass does nothing extra.
 
 Paths are stored relative to the photos destination so a moved mount does not
-break them. Only the ``original`` files (and a Live Photo's video) are indexed:
+break them. Photos are matched by their ``original`` files only:
 an edit, a thumbnail or a medium copy is not "the library copy" of anything.
 """
 
@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
 from src import get_logger
-from src.photo_path_utils import photo_has_edit
+from src.photo_path_utils import _EDIT_RENDITION_PREFIXES, photo_has_edit
 from src.shared_albums import atomic_write, state_file_path
 
 if TYPE_CHECKING:
@@ -33,9 +33,11 @@ INDEX_FILENAME = "photo-index.json"
 FORMAT_VERSION = 5
 # The file sizes worth indexing. A Live Photo's own video is indexed too, under the
 # variant "live_video", so a reconcile can tell that a library copy has a video of its
-# own; photo lookups never return it.
-INDEXED_VARIANTS = ("original", "live_video_original")
+# own; photo lookups never return it. Nor do they return an edit (``full``), which is indexed
+# so that ``hearts`` can name the visible file when the original is hidden as ``.original.bak``.
+INDEXED_VARIANTS = ("original", "live_video_original", "full")
 ORIGINAL = "original"
+EDIT = "full"
 LIVE_VIDEO = "live_video"
 # Anything this early is a missing date (iCloudPy falls back to the epoch), not a capture time.
 _MIN_CAPTURE_SECOND = 86400
@@ -51,7 +53,7 @@ class Entry:
         taken: Capture time in whole seconds since the epoch
         stem: File name without its extension
         kind: ``photo`` or ``video``
-        fingerprint: Apple's fingerprint of the original, when it has one
+        fingerprint: Apple's fingerprint of the original (of the edit, for an edit), when it has one
         pixels: Width times height of the original, 0 when unknown
         variant: Which file this is: ``original`` or ``live_video`` (a Live Photo's video)
         asset_id: The library asset's id (its master record name); a Live Photo's video carries its still's
@@ -116,7 +118,8 @@ class PhotoIndex:
         for (library, asset_id), found in self._by_asset.items():
             read = [e for e in found if e.variant == ORIGINAL and e.favorite is not None]
             if read and library in self._complete and library.startswith(library_prefix):
-                hearts[asset_id] = (read[0].path, any(e.favorite for e in read))
+                visible = next((e for e in found if e.variant == EDIT), read[0])
+                hearts[asset_id] = (visible.path, any(e.favorite for e in read))
         return hearts
 
     def by_asset(self, library: str, asset_id: str) -> list[Entry]:
@@ -174,6 +177,13 @@ def is_hearted(asset_record: dict) -> bool:
     return bool(((asset_record.get("fields") or {}).get("isFavorite") or {}).get("value"))
 
 
+def edit_fingerprint(asset_record: dict) -> str | None:
+    """Apple's fingerprint of a photo's current edit, which changes when it is edited again."""
+    fields = asset_record.get("fields") or {}
+    values = [(fields.get(f"{prefix}Fingerprint") or {}).get("value") for prefix in _EDIT_RENDITION_PREFIXES]
+    return next((value for value in values if value), None)
+
+
 def _pixels(photo) -> int:
     """Width times height of the original, 0 when iCloud does not say."""
     try:
@@ -216,7 +226,7 @@ class Recorder:
     def record(self, photo, file_size: str, path: str, library: str | None = None) -> None:
         """Record a library file that is on disk and verified.
 
-        Only the original and a Live Photo's video are indexed. Nothing is recorded for a
+        Only the original, a Live Photo's video and the edit are indexed. Nothing is recorded for a
         photo without a capture time. Never raises: a record the index cannot
         read is simply not matched.
 
@@ -235,6 +245,8 @@ class Recorder:
                 return
             fields = photo._master_record["fields"]  # noqa: SLF001 - no public accessor for the fingerprint
             fingerprint = (fields.get("resOriginalFingerprint") or {}).get("value")
+            if file_size == EDIT:
+                fingerprint = edit_fingerprint(photo._asset_record)  # noqa: SLF001
             live = file_size == "live_video_original"
             entry = Entry(
                 library=library,

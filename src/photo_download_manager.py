@@ -10,6 +10,7 @@ import contextlib
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
+from typing import TYPE_CHECKING
 
 from src import DEFAULT_REQUEST_TIMEOUT_SEC, config_parser, get_logger
 from src.download_report import get_download_report
@@ -17,6 +18,7 @@ from src.hardlink_registry import HardlinkRegistry
 from src.photo_file_utils import create_hardlink, download_photo_from_server
 from src.photo_path_utils import (
     _LIVE_VIDEO_SIZES,
+    ORIGINAL_BAK,
     create_folder_path_if_needed,
     generate_photo_filename_with_metadata,
     get_default_filename_format,
@@ -27,6 +29,9 @@ from src.photo_path_utils import (
     version_record_id,
 )
 from src.shared_albums import photo_index
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 LOGGER = get_logger()
 
@@ -123,6 +128,53 @@ def get_max_threads_for_download(config) -> int:
     return config_parser.get_app_max_threads(config)
 
 
+def _move_original(photo, path: str, taken: Callable[[str], bool]) -> None:
+    """Rename an original already on disk to ``path`` when only its ``.original.bak`` ending changed.
+
+    A photo gains the ending when it is edited and loses it when the edit is
+    reverted. Moving the file saves downloading it again, and keeps the only
+    local copy out of obsolete cleanup's reach. ``taken`` says whether this
+    pass has given a path to another photo.
+    """
+    from src.photo_file_utils import check_photo_exists
+
+    if taken(path) or check_photo_exists(photo, "original", path):
+        return
+    hidden = path.endswith(ORIGINAL_BAK)
+    if hidden and os.path.isfile(path):
+        return  # another photo's original
+    folder = os.path.dirname(path)
+    names = (
+        generate_photo_filename_with_metadata(photo, "original"),
+        generate_photo_filename_with_metadata(photo, "original", "metadata"),
+    )
+    for name in names:
+        visible = normalize_file_path(os.path.join(folder, name.removesuffix(ORIGINAL_BAK)))
+        old = visible if hidden else f"{visible}{ORIGINAL_BAK}"
+        if not taken(old) and check_photo_exists(photo, "original", old):
+            LOGGER.info(f"Renaming {old} -> {path}")
+            os.replace(old, path)
+            return
+
+
+def _is_own_older_edit(photo, path: str, taken: Callable[[str], bool]) -> bool:
+    """Whether the file at ``path`` is an earlier edit of this same photo.
+
+    The edit and its ``.original.bak`` share a name, so when that hidden file is
+    this photo's original, the visible one beside it is this photo's too.
+    """
+    from src.photo_file_utils import check_photo_exists
+
+    if taken(path) or not os.path.isfile(path) or "original" not in photo.versions:
+        return False
+    original = generate_photo_filename_with_metadata(photo, "original")
+    return original.endswith(ORIGINAL_BAK) and check_photo_exists(
+        photo,
+        "original",
+        normalize_file_path(os.path.join(os.path.dirname(path), original)),
+    )
+
+
 def _move_master_named_edit(photo, file_size: str, folder: str, path: str) -> None:
     """Move an edit left under its old, master-record name onto ``path``.
 
@@ -200,7 +252,12 @@ def generate_photo_path(photo, file_size: str, destination_path: str, folder_for
     _moves_the_still = file_size in _LIVE_VIDEO_SIZES
 
     # Rename legacy files if they exist
-    if not (_moves_the_still and file_path == still_path):
+    # In ``simple`` naming without folder_format, a plain name in this folder is
+    # current, not legacy: it can be another photo, or this photo's other version.
+    _is_current = get_default_filename_format() == "simple" and os.path.dirname(normalized_path) == os.path.dirname(
+        normalize_file_path(file_path),
+    )
+    if not (_moves_the_still and file_path == still_path) and not _is_current:
         rename_legacy_file_if_exists(file_path, normalized_path)
     if not (_moves_the_still and file_size_path == still_path):
         rename_legacy_file_if_exists(file_size_path, normalized_path)
@@ -344,6 +401,13 @@ def collect_download_task(
     # Check if photo already exists with correct size
     from src.photo_file_utils import check_photo_exists
 
+    def taken(path: str) -> bool:
+        """Whether this pass has given ``path`` to another photo."""
+        return path in (files or ()) or path in (claimed_paths or ())
+
+    if file_size == "original":
+        _move_original(photo, photo_path, taken)
+
     if check_photo_exists(photo, file_size, photo_path):
         _own(photo, file_size, photo_path, files, photo_index.current())
         return None
@@ -373,7 +437,12 @@ def collect_download_task(
     in_flight_collision = False
     if is_non_unique and claimed_paths is not None:
         in_flight_collision = photo_path in claimed_paths
-    if is_non_unique and (os.path.isfile(photo_path) or in_flight_collision):
+    if file_size == "full" and _is_own_older_edit(photo, photo_path, taken):
+        # Replaced in place once the new edit has arrived; kept until then.
+        if files is not None:
+            with files_lock:
+                files.add(photo_path)
+    elif is_non_unique and (os.path.isfile(photo_path) or in_flight_collision):
         # Protect the file we are stepping around. This branch exists to
         # "preserve both photos", but obsolete-file cleanup deletes anything
         # absent from ``files`` -- so without this the run writes the suffix
@@ -393,6 +462,8 @@ def collect_download_task(
             photo, file_size, "metadata",
         )
         photo_path = normalize_file_path(os.path.join(suffix_folder, suffix_basename))
+        if file_size == "original":
+            _move_original(photo, photo_path, taken)
         LOGGER.info(
             f"Filename collision for {photo.filename} (id={photo.id}); "
             f"using suffix path {photo_path} to preserve both photos.",
