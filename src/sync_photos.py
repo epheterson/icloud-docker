@@ -475,6 +475,7 @@ def _sync_photos(config, photos, recorder):
     """
     # A new report per run: failures are reported once per asset per pass.
     reset_download_report()
+    settings = photo_change_tokens.settings_key(config)  # before anything below reorders a list in it
     # Parse configuration using centralized config parser
     destination_path = config_parser.prepare_photos_destination(config=config)
     library_destinations = config_parser.get_photos_library_destinations(config=config)
@@ -616,7 +617,7 @@ def _sync_photos(config, photos, recorder):
 
     indexed = recorder is not None and recorder.finish(libraries, failed_libraries | indexing_libraries)
     if tokens and not (failed_libraries or indexing_libraries or total_failed):
-        web_signals.record_photo_change_tokens(tokens, indexed=indexed)
+        web_signals.record_photo_change_tokens(tokens, settings=settings, indexed=indexed)
     log_download_summary()
     return total_successful, total_failed
 

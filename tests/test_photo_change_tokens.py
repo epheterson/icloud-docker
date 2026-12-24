@@ -131,7 +131,7 @@ class TestSkipPass(_OwnState):
     CONFIG = {"photos": {}}
 
     def test_reads_the_saved_tokens_and_asks_every_library(self):
-        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved", "SharedSync-1": "s-saved"})
+        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved", "SharedSync-1": "s-saved"}, settings=tokens.settings_key(self.CONFIG))
         photos = _Photos(
             zones={"PrimarySync": "t-now", "SharedSync-1": "s-now"},
             feeds={"PrimarySync": [_page()], "SharedSync-1": [_page()]},
@@ -141,9 +141,16 @@ class TestSkipPass(_OwnState):
         self.assertEqual(sorted(photos.asked), [("PrimarySync", "t-saved"), ("SharedSync-1", "s-saved")])
 
     def test_only_the_filtered_libraries(self):
-        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"})
+        config = {"photos": {"filters": {"libraries": ["PrimarySync"]}}}
+        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, settings=tokens.settings_key(config))
         photos = _Photos(feeds={"PrimarySync": [_page()]}, libraries=("PrimarySync", "SharedSync-1"))
-        self.assertTrue(tokens.skip_pass({"photos": {"filters": {"libraries": ["PrimarySync"]}}}, photos))
+        self.assertTrue(tokens.skip_pass(config, photos))
+
+    def test_changed_photo_settings_run_the_pass(self):
+        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, settings=tokens.settings_key(self.CONFIG))
+        for changed, skips in (({"sync_interval": 60}, True), ({"filters": {"file_sizes": ["full"]}}, False)):
+            photos = _Photos(feeds={"PrimarySync": [_page()]})
+            self.assertEqual(tokens.skip_pass({"photos": changed}, photos), skips, changed)
 
     def test_no_saved_tokens_or_no_libraries_runs_the_pass(self):
         self.assertFalse(tokens.skip_pass(self.CONFIG, _Photos()))
@@ -248,28 +255,28 @@ class TestSkipWithTheIndex(_OwnState):
 
     def test_skips_when_the_pass_that_saved_the_tokens_wrote_the_index(self):
         _index().save()
-        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, indexed=True)
+        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, settings=tokens.settings_key(self.CONFIG), indexed=True)
         self.assertTrue(tokens.skip_pass(self.CONFIG, self._photos(_asset(isFavorite=1))))
         self.assertFalse(tokens.skip_pass(self.CONFIG, self._photos(_asset(trashReason=1))))
 
     def test_runs_the_pass_when_the_index_cannot_vouch(self):
         favourite = _asset(isFavorite=1)
-        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, indexed=True)
+        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, settings=tokens.settings_key(self.CONFIG), indexed=True)
         self.assertFalse(tokens.skip_pass(self.CONFIG, self._photos(favourite)), "no index file")
         _index(complete=()).save()
         self.assertFalse(tokens.skip_pass(self.CONFIG, self._photos(favourite)), "library not complete")
         _index().save()
-        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, indexed=False)
+        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, settings=tokens.settings_key(self.CONFIG), indexed=False)
         self.assertFalse(tokens.skip_pass(self.CONFIG, self._photos(favourite)), "another pass wrote it")
 
     def test_a_member_never_reads_the_primary_index(self):
         _index().save()
         with web_signals.as_account("member"):
-            web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, indexed=True)
+            web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, settings=tokens.settings_key(self.CONFIG), indexed=True)
             self.assertFalse(tokens.skip_pass(self.CONFIG, self._photos(_asset(isFavorite=1))))
 
     def test_a_quiet_feed_never_loads_the_index(self):
-        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, indexed=True)
+        web_signals.record_photo_change_tokens({"PrimarySync": "t-saved"}, settings=tokens.settings_key(self.CONFIG), indexed=True)
         with patch.object(tokens.photo_index.PhotoIndex, "load", side_effect=AssertionError("loaded")):
             self.assertTrue(tokens.skip_pass(self.CONFIG, self._photos({"recordType": "CPLMemory"})))
 
@@ -306,6 +313,10 @@ class TestTheTokensAreSavedOnlyAfterACleanPass(_OwnState):
         saved = self._run()
         self.assertEqual(saved["tokens"], {"PrimarySync": "t-before"})
         self.assertGreater(saved["full_at"], 0)
+
+    def test_the_settings_saved_are_the_ones_the_next_check_reads(self):
+        config = {"app": {"root": "/icloud"}, "photos": {"destination": "photos"}}
+        self.assertEqual(self._run()["settings"], tokens.settings_key(config))
 
     def test_says_whether_the_pass_wrote_the_index(self):
         self.assertFalse(self._run()["indexed"])

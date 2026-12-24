@@ -17,11 +17,14 @@ edit added or removed, or a new capture date runs the pass. Without the
 index, any photo record does.
 
 Anything else -- an unknown record type, an error, a missing or rejected
-token, a full pass more than a week ago -- runs the pass as before. The token saved is the one read *before* the pass, and only once
-the pass succeeds, so a change made during a pass is seen by the next one.
+token, changed photo settings, a full pass more than a week ago -- runs the
+pass as before. The token saved is the one read *before* the pass, and only
+once the pass succeeds, so a change made during a pass is seen by the next one.
 """
 
 import functools
+import hashlib
+import json
 import time
 from collections import Counter
 from typing import Any
@@ -56,6 +59,15 @@ def _post(photos, path: str, body: dict) -> dict:
     )
     response.raise_for_status()
     return response.json()
+
+
+def settings_key(config: dict) -> str:
+    """A short digest of the photo settings, which decide what a pass writes and where.
+
+    The interval is left out: it only says when a pass runs.
+    """
+    settings = {k: v for k, v in (config.get("photos") or {}).items() if k != "sync_interval"}
+    return hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
 def current_tokens(photos, libraries) -> dict[str, str] | None:
@@ -188,4 +200,7 @@ def skip_pass(config: dict, photos) -> bool:
         LOGGER.debug(f"Could not list photo libraries for the change check: {e!s}")
         return False
     saved = web_signals.get_sync_state("photos").get("change_tokens")
+    if isinstance(saved, dict) and saved.get("settings") != settings_key(config):
+        LOGGER.info("Photo settings changed since the last complete pass, running a full pass")
+        return False
     return nothing_changed(photos, saved, current_tokens(photos, names))
