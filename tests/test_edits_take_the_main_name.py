@@ -6,10 +6,15 @@ from datetime import UTC, datetime
 
 import pytest
 
-from src import photo_change_tokens, sync_photos
+from src import config_parser, photo_change_tokens, sync_photos
 from src.album_sync_orchestrator import _collect_photo_download_tasks
 from src.photo_download_manager import execute_download_task
-from src.photo_path_utils import set_adjusted_suffix, set_default_filename_format, set_preserve_originals_as_bak
+from src.photo_path_utils import (
+    set_adjusted_suffix,
+    set_default_filename_format,
+    set_edits_only_for,
+    set_preserve_originals_as_bak,
+)
 from src.shared_albums import photo_index
 from src.shared_albums.photo_index import PhotoIndex, Recorder
 
@@ -63,6 +68,7 @@ def folder(request, tmp_path):
     sizes = sync_photos.apply_naming_settings(config)["file_sizes"]
     yield types.SimpleNamespace(path=photos, root=tmp_path, format=request.param, sizes=sizes)
     set_preserve_originals_as_bak(False)
+    set_edits_only_for(None)
     set_adjusted_suffix(False)
     set_default_filename_format("metadata")
 
@@ -173,6 +179,32 @@ def test_an_edit_without_an_original_does_not_replace_a_file(folder):
     del photo.bytes["original"]
     run(folder, photo)
     assert on_disk(folder)["IMG_1.jpeg"] == b"someone else's"
+
+
+@pytest.mark.parametrize(("name", "kind", "edited"), [("IMG_1.HEIC", HEIC, "IMG_1.jpeg"), ("IMG_1.JPG", JPEG, "IMG_1.JPG")])
+def test_a_trial_changes_only_the_named_photos_and_can_be_undone(folder, name, kind, edited):
+    chosen = Photo("A", b"original", b"edit", name, kind)
+    other = Photo("B", b"the other", b"its edit", name.replace("1", "2"), kind)
+    untouched = {name: b"original", other.filename: b"the other"}
+    for file, content in untouched.items():
+        (folder.path / file).write_bytes(content)
+
+    sync_photos.apply_naming_settings({"photos": {"preserve_originals_as_bak": True, "edits_only_for": ["A"], "filename_format": "simple", "filters": {"file_sizes": ["original", "full"]}}})
+    assert run(folder, chosen, other)[1] == 1
+    assert on_disk(folder) == {f"{name}.original.bak": b"original", edited: b"edit", other.filename: b"the other"}
+    assert run(folder, chosen, other)[1] == 0
+
+    set_edits_only_for([])
+    files, downloads = run(folder, chosen, other)
+    assert downloads == 0
+    assert files == {str(folder.path / file) for file in untouched}  # a HEIC's edit is left to obsolete cleanup
+    assert {file: on_disk(folder)[file] for file in untouched} == untouched
+
+
+def test_the_trial_setting_is_a_list_of_ids():
+    assert config_parser.get_photos_edits_only_for({}) is None
+    assert config_parser.get_photos_edits_only_for({"photos": {"edits_only_for": "A"}}) == ["A"]
+    assert config_parser.get_photos_edits_only_for({"photos": {"edits_only_for": []}}) == []
 
 
 def _index(photo, folder):

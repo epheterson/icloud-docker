@@ -19,12 +19,12 @@ from src.photo_file_utils import create_hardlink, download_photo_from_server
 from src.photo_path_utils import (
     _LIVE_VIDEO_SIZES,
     ORIGINAL_BAK,
+    backs_up_edit,
     create_folder_path_if_needed,
     generate_photo_filename_with_metadata,
     get_default_filename_format,
     get_file_format,
     normalize_file_path,
-    photo_has_edit,
     rename_legacy_file_if_exists,
     version_record_id,
 )
@@ -59,7 +59,7 @@ def _size_present(photo, file_size: str, versions: dict) -> bool:
     """
     if file_size not in versions:
         return False
-    return file_size != "full" or photo_has_edit(photo)
+    return file_size != "full" or backs_up_edit(photo)
 
 
 def would_fall_back_to_original(photo, file_size: str) -> bool:
@@ -380,9 +380,10 @@ def collect_download_task(
             photo_path = generate_photo_path(photo, file_size, destination_path, folder_format)
             # A missing live_video_* version just means this isn't a Live Photo --
             # expected for most assets, so log at DEBUG to avoid warning-spam when
-            # live_video_original is in file_sizes. Other sizes warn as before.
+            # live_video_original is in file_sizes. Likewise a missing ``full``: most
+            # photos were never edited. Other sizes warn as before.
             msg = f"File size {file_size} not found on server. Skipping the photo {photo_path} ..."
-            if file_size.startswith("live_video_"):
+            if file_size == "full" or file_size.startswith("live_video_"):
                 LOGGER.debug(msg)
             else:
                 LOGGER.warning(msg)

@@ -1126,6 +1126,18 @@ def get_photos_preserve_originals_as_bak(config: dict) -> bool:
     return bool(value) if value is not None else False
 
 
+def get_photos_edits_only_for(config: dict) -> list[str] | None:
+    """Photo ids whose edits are backed up (``photos.edits_only_for``); None means every photo's.
+
+    For trying ``full`` with ``preserve_originals_as_bak`` on a few photos before
+    the whole library. Every other photo is treated as if it had no edit.
+    """
+    value = get_config_value_or_none(config=config, config_path=["photos", "edits_only_for"])
+    if value is None:
+        return None
+    return [str(photo_id) for photo_id in (value if isinstance(value, list) else [value])]
+
+
 def get_recycle_bin_enabled(config: dict) -> bool:
     """Whether obsolete-file cleanup moves things to the recycle bin.
 

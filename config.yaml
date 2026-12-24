@@ -177,6 +177,9 @@ photos:
   # Unedited photos, and photos whose only extra rendition is original_alt
   # (the RAW/JPEG pair alternate, not an edit), are unaffected. Default false.
   # preserve_originals_as_bak: false
+  # Try the edits on a few photos first: the iCloud ids of the only photos whose
+  # edits are backed up. Every other photo is treated as if it had no edit.
+  # edits_only_for: ["AbCd..."]
   # Seconds between syncs (positive), or negative for a one-shot run.
   # 0 is invalid: it is logged, and the default 1800 is used instead.
   sync_interval: 500

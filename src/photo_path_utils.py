@@ -178,6 +178,22 @@ def photo_has_edit(photo) -> bool:
         return False
 
 
+# Photo ids (``photo.id``) whose edits are backed up; None means every photo's.
+# ``sync_photos`` sets this once per run from ``photos.edits_only_for``.
+_EDITS_ONLY_FOR: frozenset[str] | None = None
+
+
+def set_edits_only_for(photo_ids: list[str] | None) -> None:
+    """Limit edits to these photos, to try them on a few first; None lifts the limit."""
+    global _EDITS_ONLY_FOR
+    _EDITS_ONLY_FOR = None if photo_ids is None else frozenset(photo_ids)
+
+
+def backs_up_edit(photo) -> bool:
+    """Whether the photo has an edit that this run backs up."""
+    return photo_has_edit(photo) and (_EDITS_ONLY_FOR is None or photo.id in _EDITS_ONLY_FOR)
+
+
 # When both the untouched original and the edit are requested, a plain
 # filename format (``simple``, or a user template that omits
 # ``${photo.file_size}``) can resolve both versions to the same name.
@@ -388,7 +404,7 @@ def generate_photo_filename_with_metadata(
     # Apply .original.bak hide-suffix when applicable. Uniformly handled for
     # both filename_format modes — simple+bak yields IMG_1234.HEIC.original.bak,
     # metadata+bak yields IMG_1234__original__<id>.HEIC.original.bak.
-    if _PRESERVE_ORIGINALS_AS_BAK and file_size == "original" and photo_has_edit(photo):
+    if _PRESERVE_ORIGINALS_AS_BAK and file_size == "original" and backs_up_edit(photo):
         result = f"{result}{ORIGINAL_BAK}"
 
     return result
