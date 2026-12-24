@@ -122,6 +122,10 @@ class PhotoIndex:
                 hearts[asset_id] = (visible.path, any(e.favorite for e in read))
         return hearts
 
+    def edit_paths(self) -> set[str]:
+        """The paths that hold an edit."""
+        return {e.path for found in self._by_second.values() for e in found if e.variant == EDIT}
+
     def by_asset(self, library: str, asset_id: str) -> list[Entry]:
         """Entries of one library asset (its original, and a Live Photo's video)."""
         return self._by_asset.get((library, asset_id), [])

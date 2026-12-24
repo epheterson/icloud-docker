@@ -146,7 +146,12 @@ def _usable(photos_root: str, path: str | None) -> bool:
         return False
 
 
-def _force_lost_files(state: SharedAlbumsState, root: str, photos_root: str) -> None:
+def _force_lost_files(
+    state: SharedAlbumsState,
+    root: str,
+    photos_root: str,
+    index: photo_index.PhotoIndex | None,
+) -> None:
     """Make every album whose manifest points at a file that is gone be listed again this cycle.
 
     A tag that has not moved would otherwise leave the album alone, so a photo deleted
@@ -155,16 +160,21 @@ def _force_lost_files(state: SharedAlbumsState, root: str, photos_root: str) -> 
     ``list_changes`` reads as "list it again"; the plan then matches the library again
     or downloads the album copy. One stat per manifest item, in this background step only.
 
+    A library file that now holds an edit is as good as gone: the original the album shows
+    was there, and the edit took its name.
+
     Items that vanished from the album, or that are marked unavailable, are not looked at.
     An album whose manifest is missing or unreadable (the file is set aside) is listed again
     too, so the manifest is rewritten rather than left absent until the album next changes.
     """
+    edits = index.edit_paths() if index is not None else set()
     for album in state.albums.values():
         items = read_items(manifest_path(root, album.folder))
         if items is None:
             album.ctag = None
         elif any(
-            not (_usable(photos_root, item.file) and _usable(photos_root, item.live_video))
+            (item.in_library and item.file in edits)
+            or not (_usable(photos_root, item.file) and _usable(photos_root, item.live_video))
             for item in items
             if item.removed is None and item.unavailable is None
         ):
@@ -336,7 +346,7 @@ def sync_shared_albums(config: dict, api: Any, photos_root: str) -> SharedAlbums
     index = photo_index.PhotoIndex.load(photo_index.default_path())
     # Forget files that are gone: a different file later put at the same path is not ours.
     state.written = {path for path in state.written if os.path.isfile(os.path.join(photos_root, path))}
-    _force_lost_files(state, root, photos_root)
+    _force_lost_files(state, root, photos_root, index)
     listing = list_changes(service, state, settings.exclude)
     today = datetime.now(UTC).date().isoformat()
 

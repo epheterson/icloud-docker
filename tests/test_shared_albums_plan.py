@@ -153,6 +153,12 @@ class TestAgainstTheLibrary:
         assert result.downloads == []
         assert result.items["A1"][0].match == "fingerprint"
 
+    def test_a_hidden_original_never_stands_in_for_the_album_copy(self):
+        index = index_of({"edited": True, "path": "Sam/IMG_8812.HEIC.original.bak"})
+        result = _run({"A1": [FakeAsset("S1")]}, index=index)
+        assert len(result.downloads) == 1
+        assert result.items["A1"][0].in_library is False
+
     def test_library_fingerprint_match_skips_download(self):
         asset = FakeAsset("S1", filename="IMG_0001.JPG", created=TAKEN + timedelta(days=3))
         result = _run({"A1": [asset]}, index=index_of({}))

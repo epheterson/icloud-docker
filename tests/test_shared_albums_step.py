@@ -664,6 +664,19 @@ class TestLostFiles:
         assert os.path.exists(env.path("Shared Albums", "Beach Week", "IMG_8813.JPG"))
         assert env.state().albums["A1"].ctag == "t1"
 
+    def test_an_edit_that_took_the_library_files_name_does_not_stand_in_for_it(self, env):
+        path = "Sam/2025/IMG_8813.JPG"
+        env.library_copy(path)
+        service = FakeSharedStreams([_beach()])
+        env.cycle(service)
+        assert env.manifest("Beach Week")["items"][1]["file"] == path
+        # The photo is edited: the edit has the name now and the original is hidden beside it.
+        env.library_copy(path, variant="full", edited=True, fingerprint="edit-fp")
+
+        assert env.cycle(service).new == 1
+        assert env.manifest("Beach Week")["items"][1]["file"] == "Shared Albums/Beach Week/IMG_8813.JPG"
+        assert env.cycle(service).new == 0
+
     def test_an_empty_library_file_counts_as_lost(self, env):
         library_file = env.library_copy()
         beach = _beach()

@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from src import get_logger
+from src.photo_path_utils import ORIGINAL_BAK
 from src.shared_albums import SHARED_ALBUMS_FOLDER
 from src.shared_albums.manifest import (
     MATCH_FINGERPRINT,
@@ -213,12 +214,14 @@ class Library:
 
         Tier 2 skips an edited library photo: an album shows the edit, and the library keeps only
         the original, so standing in for the album copy would lose the edit. A fingerprint match
-        is the album's own original, so an edit made later in the library does not matter.
+        is the album's own original, so an edit made later in the library does not matter,
+        unless that hid the original as ``.original.bak``, which no viewer opens.
         """
         if self.index is None:
             return None
         if MATCH_BY_FINGERPRINT and fingerprint:
-            found = self.usable(self.index.by_fingerprint(fingerprint, variant="original"))
+            originals = self.index.by_fingerprint(fingerprint, variant="original")
+            found = self.usable([e for e in originals if not e.path.endswith(ORIGINAL_BAK)])
             if found:
                 return self.best(found), MATCH_FINGERPRINT
         if second is not None:
