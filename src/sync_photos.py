@@ -413,14 +413,22 @@ def apply_naming_settings(config) -> dict:
     # get deleted) -- so there's no risk of orphan ``.bak`` files outliving
     # their parent.
     from src.photo_download_manager import set_fallback_to_original
-    from src.photo_path_utils import set_adjusted_suffix, set_edits_only_for, set_preserve_originals_as_bak
+    from src.photo_path_utils import (
+        LIVE_VIDEO_EDIT,
+        set_adjusted_suffix,
+        set_edits_only_for,
+        set_preserve_originals_as_bak,
+    )
 
     hide_originals = config_parser.get_photos_preserve_originals_as_bak(config=config) and "full" in file_sizes
     set_preserve_originals_as_bak(hide_originals)
     set_edits_only_for(config_parser.get_photos_edits_only_for(config=config))
     if hide_originals:
-        # The original first: it has to give up its name before the edit takes it.
-        file_sizes.sort(key=lambda size: size != "original")
+        # A Live Photo's movie changes with its still, or the two no longer pair.
+        if "live_video_original" in file_sizes and LIVE_VIDEO_EDIT not in file_sizes:
+            file_sizes.append(LIVE_VIDEO_EDIT)
+        # The originals first: they have to give up their names before the edits take them.
+        file_sizes.sort(key=lambda size: size not in ("original", "live_video_original"))
     # With both the original and the edit requested, a plain filename can
     # resolve the two versions to one path; mark the edit so one cannot
     # overwrite the other.

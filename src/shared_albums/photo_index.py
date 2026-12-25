@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
 from src import get_logger
-from src.photo_path_utils import _EDIT_RENDITION_PREFIXES, photo_has_edit
+from src.photo_path_utils import _EDIT_RENDITION_PREFIXES, LIVE_VIDEO_EDIT, photo_has_edit
 from src.shared_albums import atomic_write, state_file_path
 
 if TYPE_CHECKING:
@@ -34,8 +34,9 @@ FORMAT_VERSION = 5
 # The file sizes worth indexing. A Live Photo's own video is indexed too, under the
 # variant "live_video", so a reconcile can tell that a library copy has a video of its
 # own; photo lookups never return it. Nor do they return an edit (``full``), which is indexed
-# so that ``hearts`` can name the visible file when the original is hidden as ``.original.bak``.
-INDEXED_VARIANTS = ("original", "live_video_original", "full")
+# so that ``hearts`` can name the visible file when the original is hidden as ``.original.bak``,
+# or an edited Live Photo's movie, under its own variant.
+INDEXED_VARIANTS = ("original", "live_video_original", "full", LIVE_VIDEO_EDIT)
 ORIGINAL = "original"
 EDIT = "full"
 LIVE_VIDEO = "live_video"
@@ -55,7 +56,8 @@ class Entry:
         kind: ``photo`` or ``video``
         fingerprint: Apple's fingerprint of the original (of the edit, for an edit), when it has one
         pixels: Width times height of the original, 0 when unknown
-        variant: Which file this is: ``original`` or ``live_video`` (a Live Photo's video)
+        variant: Which file this is: ``original``, ``live_video`` (a Live Photo's video), ``full`` (the
+            edit) or ``live_video_full`` (the edit's own video)
         asset_id: The library asset's id (its master record name); a Live Photo's video carries its still's
         edited: The library photo has an edit, so its original is not what an album shows
         favorite: Hearted in iCloud; None when the pass that wrote this did not look
@@ -123,8 +125,8 @@ class PhotoIndex:
         return hearts
 
     def edit_paths(self) -> set[str]:
-        """The paths that hold an edit."""
-        return {e.path for found in self._by_second.values() for e in found if e.variant == EDIT}
+        """The paths that hold an edit, or an edited Live Photo's movie."""
+        return {e.path for found in self._by_second.values() for e in found if e.variant in (EDIT, LIVE_VIDEO_EDIT)}
 
     def by_asset(self, library: str, asset_id: str) -> list[Entry]:
         """Entries of one library asset (its original, and a Live Photo's video)."""
@@ -186,6 +188,11 @@ def edit_fingerprint(asset_record: dict) -> str | None:
     fields = asset_record.get("fields") or {}
     values = [(fields.get(f"{prefix}Fingerprint") or {}).get("value") for prefix in _EDIT_RENDITION_PREFIXES]
     return next((value for value in values if value), None)
+
+
+def edited_movie_fingerprint(asset_record: dict) -> str | None:
+    """Apple's fingerprint of the movie of a Live Photo's current edit, when the edit changed it."""
+    return ((asset_record.get("fields") or {}).get("resVidComplFingerprint") or {}).get("value")
 
 
 def _pixels(photo) -> int:
@@ -251,13 +258,15 @@ class Recorder:
             fingerprint = (fields.get("resOriginalFingerprint") or {}).get("value")
             if file_size == EDIT:
                 fingerprint = edit_fingerprint(photo._asset_record)  # noqa: SLF001
+            elif file_size == LIVE_VIDEO_EDIT:
+                fingerprint = edited_movie_fingerprint(photo._asset_record)  # noqa: SLF001
             live = file_size == "live_video_original"
             entry = Entry(
                 library=library,
                 path=os.path.relpath(path, self.root) if self.root else path,
                 taken=int(taken.timestamp()),
                 stem=os.path.splitext(photo.filename)[0],
-                kind="video" if live or photo.item_type == "movie" else "photo",
+                kind="video" if live or file_size == LIVE_VIDEO_EDIT or photo.item_type == "movie" else "photo",
                 fingerprint=fingerprint,
                 pixels=_pixels(photo),
                 variant=LIVE_VIDEO if live else file_size,

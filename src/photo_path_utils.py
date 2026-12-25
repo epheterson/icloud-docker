@@ -46,7 +46,12 @@ def folder_date(photo):
 
 # The Live Photo paired-video file_size variants. These are QuickTime movies,
 # not images, even though the parent asset's filename ends in .HEIC/.JPG.
-_LIVE_VIDEO_SIZES = frozenset({"live_video_original", "live_video_medium", "live_video_thumb"})
+_LIVE_VIDEO_SIZES = frozenset({"live_video_original", "live_video_full", "live_video_medium", "live_video_thumb"})
+
+# The movie Apple renders when a Live Photo's edit changes it (``resVidCompl*``
+# on the asset record). It carries the edited still's content id, so it, not
+# the original movie, is the one that pairs with the edited still.
+LIVE_VIDEO_EDIT = "live_video_full"
 
 
 def get_photo_name_and_extension(photo, file_size: str) -> tuple[str, str]:
@@ -191,7 +196,41 @@ def set_edits_only_for(photo_ids: list[str] | None) -> None:
 
 def backs_up_edit(photo) -> bool:
     """Whether the photo has an edit that this run backs up."""
-    return photo_has_edit(photo) and (_EDITS_ONLY_FOR is None or photo.id in _EDITS_ONLY_FOR)
+    if not photo_has_edit(photo) or not (_EDITS_ONLY_FOR is None or photo.id in _EDITS_ONLY_FOR):
+        return False
+    asset_record = getattr(photo, "_asset_record", None)
+    if not _PRESERVE_ORIGINALS_AS_BAK or not isinstance(asset_record, dict):
+        return True
+    # The original is hidden only when the edit that replaces it can be downloaded:
+    # a movie needs an edited movie, not just an edited poster frame.
+    prefix = "resVidFull" if photo.item_type == "movie" else "resJPEGFull"
+    return f"{prefix}Res" in (asset_record.get("fields") or {})
+
+
+def backs_up_edited_movie(photo) -> bool:
+    """Whether a Live Photo's edit has its own movie, and this run backs it up.
+
+    Many edits leave the movie alone. Then the record has no edited movie, or
+    the same one again, and the original movie stays where it is.
+    """
+    movie = photo.versions.get(LIVE_VIDEO_EDIT)
+    if not movie or not movie.get("url") or not movie.get("size") or not backs_up_edit(photo):
+        return False
+    edited = photo._asset_record.get("fields") or {}  # noqa: SLF001 - no public accessor for the fingerprints
+    original = photo._master_record.get("fields") or {}  # noqa: SLF001
+    fingerprint = (edited.get("resVidComplFingerprint") or {}).get("value")
+    return "resVidComplRes" in edited and (
+        fingerprint is None or fingerprint != (original.get("resOriginalVidComplFingerprint") or {}).get("value")
+    )
+
+
+def hides_original(photo, file_size: str) -> bool:
+    """Whether this version is an original that steps aside, as ``.original.bak``, for its edit."""
+    if not _PRESERVE_ORIGINALS_AS_BAK:
+        return False
+    if file_size == "live_video_original":
+        return backs_up_edited_movie(photo)
+    return file_size == "original" and backs_up_edit(photo)
 
 
 # When both the untouched original and the edit are requested, a plain
@@ -342,7 +381,8 @@ def generate_photo_filename_with_metadata(
     When ``_PRESERVE_ORIGINALS_AS_BAK`` is on AND this is the ``original``
     size AND the asset has an edited (``full``) version on iCloud, the
     filename ends with ``.original.bak`` so photo browsers skip it but the
-    file remains filesystem-recoverable.
+    file remains filesystem-recoverable. The same goes for a Live Photo's
+    original movie when the edit has its own.
 
     Works uniformly across both ``filename_format`` modes — the
     ``.original.bak`` qualifier is appended to whatever the base filename
@@ -404,7 +444,7 @@ def generate_photo_filename_with_metadata(
     # Apply .original.bak hide-suffix when applicable. Uniformly handled for
     # both filename_format modes — simple+bak yields IMG_1234.HEIC.original.bak,
     # metadata+bak yields IMG_1234__original__<id>.HEIC.original.bak.
-    if _PRESERVE_ORIGINALS_AS_BAK and file_size == "original" and backs_up_edit(photo):
+    if hides_original(photo, file_size):
         result = f"{result}{ORIGINAL_BAK}"
 
     return result

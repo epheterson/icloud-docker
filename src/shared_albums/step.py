@@ -173,7 +173,7 @@ def _force_lost_files(
         if items is None:
             album.ctag = None
         elif any(
-            (item.in_library and item.file in edits)
+            (item.in_library and (item.file in edits or item.live_video in edits))
             or not (_usable(photos_root, item.file) and _usable(photos_root, item.live_video))
             for item in items
             if item.removed is None and item.unavailable is None

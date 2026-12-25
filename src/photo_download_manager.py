@@ -9,6 +9,7 @@ ___author___ = "Mandar Patil <mandarons@pm.me>"
 import contextlib
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import UTC
 from threading import Lock
 from typing import TYPE_CHECKING
 
@@ -18,8 +19,10 @@ from src.hardlink_registry import HardlinkRegistry
 from src.photo_file_utils import create_hardlink, download_photo_from_server
 from src.photo_path_utils import (
     _LIVE_VIDEO_SIZES,
+    LIVE_VIDEO_EDIT,
     ORIGINAL_BAK,
     backs_up_edit,
+    backs_up_edited_movie,
     create_folder_path_if_needed,
     generate_photo_filename_with_metadata,
     get_default_filename_format,
@@ -34,6 +37,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 LOGGER = get_logger()
+
+# Each edited version, and the original that steps aside for it.
+_ORIGINAL_OF = {"full": "original", LIVE_VIDEO_EDIT: "live_video_original"}
+
+# How far a file's time may be from what was set: some network shares round to 2 seconds.
+_MTIME_SLACK_SEC = 2
 
 # Thread-safe lock for file set operations
 files_lock = Lock()
@@ -59,6 +68,8 @@ def _size_present(photo, file_size: str, versions: dict) -> bool:
     """
     if file_size not in versions:
         return False
+    if file_size == LIVE_VIDEO_EDIT:
+        return backs_up_edited_movie(photo)
     return file_size != "full" or backs_up_edit(photo)
 
 
@@ -128,7 +139,19 @@ def get_max_threads_for_download(config) -> int:
     return config_parser.get_app_max_threads(config)
 
 
-def _move_original(photo, path: str, taken: Callable[[str], bool]) -> None:
+def _written_for(photo, path: str) -> bool:
+    """Whether the file at ``path`` was downloaded for this photo, going by its time.
+
+    A download is stamped with the time its photo was added to iCloud. Two photos
+    can share a name, so the name alone does not say whose file it is.
+    """
+    try:
+        return abs(os.path.getmtime(path) - photo.added_date.replace(tzinfo=UTC).timestamp()) <= _MTIME_SLACK_SEC
+    except (AttributeError, KeyError, TypeError, OSError):
+        return False
+
+
+def _move_original(photo, file_size: str, path: str, taken: Callable[[str], bool]) -> None:
     """Rename an original already on disk to ``path`` when only its ``.original.bak`` ending changed.
 
     A photo gains the ending when it is edited and loses it when the edit is
@@ -138,39 +161,41 @@ def _move_original(photo, path: str, taken: Callable[[str], bool]) -> None:
     """
     from src.photo_file_utils import check_photo_exists
 
-    if taken(path) or check_photo_exists(photo, "original", path):
+    if taken(path) or check_photo_exists(photo, file_size, path):
         return
     hidden = path.endswith(ORIGINAL_BAK)
-    if hidden and os.path.isfile(path):
-        return  # another photo's original
+    if os.path.isfile(path) and (hidden or not _written_for(photo, path)):
+        return  # another photo's file
     folder = os.path.dirname(path)
     names = (
-        generate_photo_filename_with_metadata(photo, "original"),
-        generate_photo_filename_with_metadata(photo, "original", "metadata"),
+        generate_photo_filename_with_metadata(photo, file_size),
+        generate_photo_filename_with_metadata(photo, file_size, "metadata"),
     )
     for name in names:
         visible = normalize_file_path(os.path.join(folder, name.removesuffix(ORIGINAL_BAK)))
         old = visible if hidden else f"{visible}{ORIGINAL_BAK}"
-        if not taken(old) and check_photo_exists(photo, "original", old):
+        if not taken(old) and check_photo_exists(photo, file_size, old):
             LOGGER.info(f"Renaming {old} -> {path}")
             os.replace(old, path)
             return
 
 
-def _is_own_older_edit(photo, path: str, taken: Callable[[str], bool]) -> bool:
+def _is_own_older_edit(photo, file_size: str, path: str, taken: Callable[[str], bool]) -> bool:
     """Whether the file at ``path`` is an earlier edit of this same photo.
 
-    The edit and its ``.original.bak`` share a name, so when that hidden file is
-    this photo's original, the visible one beside it is this photo's too.
+    The edit and its ``.original.bak`` share a name, so that hidden file has to be
+    this photo's original. The visible one can still be another photo of the same
+    name, so its time has to be this photo's too.
     """
     from src.photo_file_utils import check_photo_exists
 
-    if taken(path) or not os.path.isfile(path) or "original" not in photo.versions:
+    original_size = _ORIGINAL_OF[file_size]
+    if taken(path) or not _written_for(photo, path) or original_size not in photo.versions:
         return False
-    original = generate_photo_filename_with_metadata(photo, "original")
+    original = generate_photo_filename_with_metadata(photo, original_size)
     return original.endswith(ORIGINAL_BAK) and check_photo_exists(
         photo,
-        "original",
+        original_size,
         normalize_file_path(os.path.join(os.path.dirname(path), original)),
     )
 
@@ -370,6 +395,8 @@ def collect_download_task(
     # corrupt data rather than a substitute.
     versions = photo.versions
     if not _size_present(photo, file_size, versions):
+        if file_size == LIVE_VIDEO_EDIT:
+            return None  # most photos; added to the sizes by us, so there is nothing to say
         if would_fall_back_to_original(photo, file_size):
             LOGGER.debug(
                 f"File size {file_size} not found on server for {photo.filename}. "
@@ -406,8 +433,8 @@ def collect_download_task(
         """Whether this pass has given ``path`` to another photo."""
         return path in (files or ()) or path in (claimed_paths or ())
 
-    if file_size == "original":
-        _move_original(photo, photo_path, taken)
+    if file_size in _ORIGINAL_OF.values():
+        _move_original(photo, file_size, photo_path, taken)
 
     if check_photo_exists(photo, file_size, photo_path):
         _own(photo, file_size, photo_path, files, photo_index.current())
@@ -438,7 +465,7 @@ def collect_download_task(
     in_flight_collision = False
     if is_non_unique and claimed_paths is not None:
         in_flight_collision = photo_path in claimed_paths
-    if file_size == "full" and _is_own_older_edit(photo, photo_path, taken):
+    if file_size in _ORIGINAL_OF and _is_own_older_edit(photo, file_size, photo_path, taken):
         # Replaced in place once the new edit has arrived; kept until then.
         if files is not None:
             with files_lock:
@@ -463,8 +490,8 @@ def collect_download_task(
             photo, file_size, "metadata",
         )
         photo_path = normalize_file_path(os.path.join(suffix_folder, suffix_basename))
-        if file_size == "original":
-            _move_original(photo, photo_path, taken)
+        if file_size in _ORIGINAL_OF.values():
+            _move_original(photo, file_size, photo_path, taken)
         LOGGER.info(
             f"Filename collision for {photo.filename} (id={photo.id}); "
             f"using suffix path {photo_path} to preserve both photos.",

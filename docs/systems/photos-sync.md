@@ -64,6 +64,7 @@ Photos sync is purely a download system. It writes to the local filesystem at th
 | `medium` | Medium-quality; on an edited asset it describes the edit |
 | `thumb` | Thumbnail; on an edited asset it describes the edit |
 | `live_video_original` | Live Photo video (full-res) |
+| `live_video_full` | The edited Live Photo's own video (`resVidCompl*` on the `CPLAsset` record), when the edit changed it. Added by itself when `preserve_originals_as_bak` is on with `full` and `live_video_original`: it takes the video's name and the original video waits as `.original.bak`, because only the edited video pairs with the edited still |
 | `live_video_medium` | Live Photo video (medium) |
 | `live_video_thumb` | Live Photo video (thumb) |
 

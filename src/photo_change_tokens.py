@@ -108,7 +108,7 @@ def _touches_files(record: dict, library: str, load_index) -> str:
         if not known:
             return "new photo"
         fingerprint = _value(fields, "resOriginalFingerprint")
-        originals = [e for e in known if e.variant != photo_index.EDIT]
+        originals = [e for e in known if e.variant in (photo_index.ORIGINAL, photo_index.LIVE_VIDEO)]
         return "new original" if any(e.fingerprint != fingerprint for e in originals) else ""
     master = (_value(fields, "masterRef") or {}).get("recordName")
     if master is None:
@@ -126,6 +126,11 @@ def _touches_files(record: dict, library: str, load_index) -> str:
     edit = photo_index.edit_fingerprint(record)
     if any(e.fingerprint != edit for e in known if e.variant == photo_index.EDIT):
         return "new edit"
+    variants = {e.variant for e in known}
+    if {photo_index.EDIT, photo_index.LIVE_VIDEO} <= variants:
+        movies = {e.fingerprint for e in known if e.variant == photo_path_utils.LIVE_VIDEO_EDIT} or {None}
+        if movies != {photo_index.edited_movie_fingerprint(record)}:
+            return "new edit"
     if not isinstance(taken, int | float) or any(e.taken != int(taken / 1000) for e in known):
         return "capture date"
     hearted = photo_index.is_hearted(record)
