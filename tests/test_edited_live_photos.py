@@ -18,7 +18,14 @@ from src.photo_path_utils import (
 )
 from src.shared_albums import photo_index, step
 from src.shared_albums.photo_index import PhotoIndex, Recorder
-from tests.test_edits_take_the_main_name import HEIC, JPEG, Photo, on_disk
+from tests.test_edits_take_the_main_name import (  # noqa: F401 - ledger is a fixture
+    HEIC,
+    JPEG,
+    Photo,
+    ledger,
+    on_disk,
+    version_fields,
+)
 
 MOV = "com.apple.quicktime-movie"
 SIZES = ["live_video_original", "full", "original"]
@@ -38,7 +45,7 @@ class LivePhoto(Photo):
         super().__init__(photo_id, original, edit, **kwargs)
         self.types |= {"live_video_original": MOV, "live_video_full": MOV}
         self.bytes["live_video_original"] = video
-        self._master_record["fields"]["resOriginalVidComplFingerprint"] = {"value": f"fp-{video}"}
+        self._master_record["fields"] |= version_fields("resOriginalVidCompl", video)
         self.edit(edit, movie)
 
     def edit(self, content, movie=None):
@@ -46,10 +53,7 @@ class LivePhoto(Photo):
         self.bytes.pop("live_video_full", None)
         if movie is not None:
             self.bytes["live_video_full"] = movie
-            self._asset_record["fields"] |= {
-                "resVidComplRes": {"value": 1},
-                "resVidComplFingerprint": {"value": f"fp-{movie}"},
-            }
+            self._asset_record["fields"] |= version_fields("resVidCompl", movie)
 
 
 def settings(**photos):
@@ -268,6 +272,7 @@ class Video(Photo):
     """A plain video, whose edit is a movie."""
 
     item_type = "movie"
+    VIDEO_VERSION_LOOKUP = {"original": "resOriginal", "full": "resVidFull"}  # noqa: RUF012
 
     def __init__(self, photo_id, original, edit=None):
         super().__init__(photo_id, original, edit, "IMG_1.MOV", MOV)
@@ -327,7 +332,7 @@ def test_the_index_keeps_the_two_movies_apart(folder):
     assert [e.path for e in index.by_second(second, variant="live_video")] == ["IMG_1.MOV.original.bak"]
     assert [(e.path, e.kind) for e in index.by_second(second, variant="live_video_full")] == [("IMG_1.MOV", "video")]
     assert index.edit_paths() == {"IMG_1.jpeg", "IMG_1.MOV"}
-    master = {"recordType": "CPLMaster", "recordName": "A", "fields": {}}
+    master = {"recordType": "CPLMaster", **photo._master_record}
     assert photo_change_tokens._touches_files(master, "SharedSync-1", lambda: index) == ""
 
 

@@ -1,12 +1,15 @@
 """An edit has the photo's own name and its original waits beside it as ``.original.bak``."""
 
+import base64
+import hashlib
 import io
 import types
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 import pytest
 
-from src import config_parser, photo_change_tokens, sync_photos
+from src import config_parser, photo_change_tokens, photo_ownership, sync_photos
 from src.album_sync_orchestrator import _collect_photo_download_tasks
 from src.photo_download_manager import execute_download_task
 from src.photo_path_utils import (
@@ -21,10 +24,29 @@ from src.shared_albums.photo_index import PhotoIndex, Recorder
 HEIC, JPEG = "public.heic", "public.jpeg"
 
 
+def fingerprint(content):
+    """What iCloud gives as the fingerprint of these bytes."""
+    salted = b"com.apple.XattrObjectSalt\0com.apple.DataObjectSalt\0" + content
+    return base64.b64encode(b"\x01" + hashlib.sha1(salted).digest()).decode()
+
+
+def version_fields(prefix, content):
+    return {f"{prefix}Res": {"value": 1}, f"{prefix}Fingerprint": {"value": fingerprint(content)}}
+
+
+@pytest.fixture(autouse=True)
+def ledger(tmp_path_factory):
+    """A ledger of its own for each test, outside the photos folder."""
+    path = tmp_path_factory.mktemp("config") / "ledger.jsonl"
+    with patch.object(photo_ownership, "_ledger_path", return_value=str(path)):
+        yield path
+
+
 class Photo:
     """An iCloud photo whose downloads are the bytes given here."""
 
     item_type = "image"
+    PHOTO_VERSION_LOOKUP = {"original": "resOriginal", "full": "resJPEGFull"}  # noqa: RUF012
     created = datetime(2026, 11, 4, tzinfo=UTC)
     asset_date = added_date = created
     dimensions = (1, 1)
@@ -34,7 +56,7 @@ class Photo:
         self.filename = filename
         self.bytes = {"original": original}
         self.types = {"original": original_type, "full": JPEG}
-        self._master_record = {"recordName": photo_id, "fields": {}}
+        self._master_record = {"recordName": photo_id, "fields": version_fields("resOriginal", original)}
         self.edit(edit)
 
     def edit(self, content):
@@ -42,7 +64,7 @@ class Photo:
         fields = {}
         if content is not None:
             self.bytes["full"] = content
-            fields = {"resJPEGFullRes": {"value": 1}, "resJPEGFullFingerprint": {"value": f"fp-{content}"}}
+            fields = version_fields("resJPEGFull", content)
         self._asset_record = {"recordName": f"asset-{self.id}", "fields": fields}
 
     @property
@@ -237,6 +259,6 @@ def test_a_second_edit_runs_the_pass(folder):
     assert why() == ""
     photo.edit(b"again")
     assert why() == "new edit"
-    master = {"recordType": "CPLMaster", "recordName": "A", "fields": {}}
+    master = {"recordType": "CPLMaster", **photo._master_record}
     assert photo_change_tokens._touches_files(master, "SharedSync-1", lambda: index) == ""
     assert photo_index.edit_fingerprint({}) is None

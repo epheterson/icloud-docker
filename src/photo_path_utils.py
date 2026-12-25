@@ -114,6 +114,11 @@ def set_preserve_originals_as_bak(value: bool) -> None:
     _PRESERVE_ORIGINALS_AS_BAK = bool(value)
 
 
+def preserves_originals_as_bak() -> bool:
+    """Whether originals step aside for their edits in this run."""
+    return _PRESERVE_ORIGINALS_AS_BAK
+
+
 # The rendition fields Apple writes to the ``CPLAsset`` record for an edit:
 # the still (``resJPEGFullRes``) and the movie (``resVidFullRes``). A ``full``
 # that icloudpy read from the ``CPLMaster`` record is a different thing -- the

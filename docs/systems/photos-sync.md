@@ -12,7 +12,9 @@ The photos sync system (`src/sync_photos.py` + 6 helper modules) handles downloa
 - Handle date-based folder organization via `folder_format`
 - Name files via `photos.filename_format` (metadata/simple) or a single
   `photos.file_format` template; optionally preserve originals of edited
-  photos as `*.original.bak` (`photos.preserve_originals_as_bak`)
+  photos as `*.original.bak` (`photos.preserve_originals_as_bak`). While this is on, `photo_ownership`
+  notes whose file each path is in `.photo-files.jsonl` in the config folder, and a file is renamed or
+  replaced only when that note or Apple's fingerprint of its contents proves it is the same photo's
 - Clean up obsolete local photos when enabled
 - Bound download streams with `photos.request_timeout` (default 30s)
 

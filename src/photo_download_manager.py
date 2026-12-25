@@ -9,11 +9,10 @@ ___author___ = "Mandar Patil <mandarons@pm.me>"
 import contextlib
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import UTC
 from threading import Lock
 from typing import TYPE_CHECKING
 
-from src import DEFAULT_REQUEST_TIMEOUT_SEC, config_parser, get_logger
+from src import DEFAULT_REQUEST_TIMEOUT_SEC, config_parser, get_logger, photo_ownership
 from src.download_report import get_download_report
 from src.hardlink_registry import HardlinkRegistry
 from src.photo_file_utils import create_hardlink, download_photo_from_server
@@ -28,6 +27,7 @@ from src.photo_path_utils import (
     get_default_filename_format,
     get_file_format,
     normalize_file_path,
+    preserves_originals_as_bak,
     rename_legacy_file_if_exists,
     version_record_id,
 )
@@ -37,12 +37,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 LOGGER = get_logger()
-
-# Each edited version, and the original that steps aside for it.
-_ORIGINAL_OF = {"full": "original", LIVE_VIDEO_EDIT: "live_video_original"}
-
-# How far a file's time may be from what was set: some network shares round to 2 seconds.
-_MTIME_SLACK_SEC = 2
 
 # Thread-safe lock for file set operations
 files_lock = Lock()
@@ -139,16 +133,51 @@ def get_max_threads_for_download(config) -> int:
     return config_parser.get_app_max_threads(config)
 
 
-def _written_for(photo, path: str) -> bool:
-    """Whether the file at ``path`` was downloaded for this photo, going by its time.
+def _original_paths(photo, file_size: str, folder: str) -> list[str]:
+    """Everywhere in ``folder`` this original can be: short or long name, hidden or not."""
+    names = (
+        generate_photo_filename_with_metadata(photo, file_size),
+        generate_photo_filename_with_metadata(photo, file_size, "metadata"),
+    )
+    visible = [normalize_file_path(os.path.join(folder, name.removesuffix(ORIGINAL_BAK))) for name in names]
+    return [*visible, *(f"{path}{ORIGINAL_BAK}" for path in visible)]
 
-    A download is stamped with the time its photo was added to iCloud. Two photos
-    can share a name, so the name alone does not say whose file it is.
+
+def _is_backed_up(photo, file_size: str, path: str, taken: Callable[[str], bool]) -> bool:
+    """Whether the file at ``path`` is this version of this photo.
+
+    Its size decides, as ever, unless originals step aside for edits: then files
+    get renamed and replaced, and it has to be the right photo's file. Reading a
+    whole library to prove that would take hours, so an original the ledger does
+    not know is read only when there is a doubt: another photo has claimed the
+    file, the ledger knows the name but not this file (a crash, or a change from
+    outside), or this photo's original may be under another of its names.
     """
-    try:
-        return abs(os.path.getmtime(path) - photo.added_date.replace(tzinfo=UTC).timestamp()) <= _MTIME_SLACK_SEC
-    except (AttributeError, KeyError, TypeError, OSError):
+    from src.photo_file_utils import check_photo_exists
+
+    if not check_photo_exists(photo, file_size, path):
         return False
+    if not _tracks_owners(file_size):
+        return True
+    noted = photo_ownership.noted_as(photo, file_size, path, taken(path))
+    if noted is None:
+        others = _original_paths(photo, file_size, os.path.dirname(path)) if file_size in photo_ownership.ORIGINALS else ()
+        doubt = (
+            file_size in photo_ownership.EDITS
+            or taken(path)
+            or photo_ownership.is_mentioned(path)
+            or any(other != path and check_photo_exists(photo, file_size, other) for other in others)
+        )
+        if not doubt:
+            return True
+        noted = photo_ownership.is_proven(photo, file_size, path)
+    if noted:
+        photo_ownership.note(photo, file_size, path)
+    return noted
+
+
+def _tracks_owners(file_size: str) -> bool:
+    return preserves_originals_as_bak() and file_size in photo_ownership.ORIGINALS | photo_ownership.EDITS
 
 
 def _move_original(photo, file_size: str, path: str, taken: Callable[[str], bool]) -> None:
@@ -156,48 +185,41 @@ def _move_original(photo, file_size: str, path: str, taken: Callable[[str], bool
 
     A photo gains the ending when it is edited and loses it when the edit is
     reverted. Moving the file saves downloading it again, and keeps the only
-    local copy out of obsolete cleanup's reach. ``taken`` says whether this
-    pass has given a path to another photo.
+    local copy out of obsolete cleanup's reach. Only a file whose contents are
+    this original is moved, and only onto a free name or this photo's own edit.
+    ``taken`` says whether this pass has given a path to another photo.
     """
     from src.photo_file_utils import check_photo_exists
 
-    if taken(path) or check_photo_exists(photo, file_size, path):
-        return
-    hidden = path.endswith(ORIGINAL_BAK)
-    if os.path.isfile(path) and (hidden or not _written_for(photo, path)):
-        return  # another photo's file
-    folder = os.path.dirname(path)
-    names = (
-        generate_photo_filename_with_metadata(photo, file_size),
-        generate_photo_filename_with_metadata(photo, file_size, "metadata"),
-    )
-    for name in names:
-        visible = normalize_file_path(os.path.join(folder, name.removesuffix(ORIGINAL_BAK)))
-        old = visible if hidden else f"{visible}{ORIGINAL_BAK}"
-        if not taken(old) and check_photo_exists(photo, file_size, old):
+    if taken(path) or (os.path.isfile(path) and not photo_ownership.is_own_edit(photo, path)):
+        return  # already this original, another photo's file, or nobody knows whose
+    for old in _original_paths(photo, file_size, os.path.dirname(path)):
+        if (
+            old != path
+            and not taken(old)
+            and check_photo_exists(photo, file_size, old)
+            and photo_ownership.is_proven(photo, file_size, old)
+        ):
             LOGGER.info(f"Renaming {old} -> {path}")
+            photo_ownership.forget(path)
             os.replace(old, path)
+            photo_ownership.note(photo, file_size, path)
             return
 
 
-def _is_own_older_edit(photo, file_size: str, path: str, taken: Callable[[str], bool]) -> bool:
-    """Whether the file at ``path`` is an earlier edit of this same photo.
+def _keep_until_replaced(photo, file_size: str, path: str, files: set[str]) -> None:
+    """Keep from cleanup what this download replaces, and any file that may be this photo's original.
 
-    The edit and its ``.original.bak`` share a name, so that hidden file has to be
-    this photo's original. The visible one can still be another photo of the same
-    name, so its time has to be this photo's too.
+    The download can fail, and until it has worked that file may be the only copy.
     """
     from src.photo_file_utils import check_photo_exists
 
-    original_size = _ORIGINAL_OF[file_size]
-    if taken(path) or not _written_for(photo, path) or original_size not in photo.versions:
-        return False
-    original = generate_photo_filename_with_metadata(photo, original_size)
-    return original.endswith(ORIGINAL_BAK) and check_photo_exists(
-        photo,
-        original_size,
-        normalize_file_path(os.path.join(os.path.dirname(path), original)),
-    )
+    keep = {path} if os.path.isfile(path) else set()
+    if file_size in photo_ownership.ORIGINALS:
+        others = _original_paths(photo, file_size, os.path.dirname(path))
+        keep |= {other for other in others if check_photo_exists(photo, file_size, other)}
+    with files_lock:
+        files |= keep
 
 
 def _move_master_named_edit(photo, file_size: str, folder: str, path: str) -> None:
@@ -320,6 +342,8 @@ def generate_photo_path(photo, file_size: str, destination_path: str, folder_for
             legacy_mislabeled not in (normalized_path, still_path)
             and expected_size is not None
             and candidate_size == expected_size
+            # With the still hidden for its edit, another photo can have this name.
+            and (not _tracks_owners(file_size) or photo_ownership.is_proven(photo, file_size, legacy_mislabeled))
         ):
             rename_legacy_file_if_exists(legacy_mislabeled, normalized_path)
 
@@ -426,17 +450,16 @@ def collect_download_task(
     # Generate photo path
     photo_path = generate_photo_path(photo, file_size, destination_path, folder_format)
 
-    # Check if photo already exists with correct size
-    from src.photo_file_utils import check_photo_exists
-
     def taken(path: str) -> bool:
         """Whether this pass has given ``path`` to another photo."""
         return path in (files or ()) or path in (claimed_paths or ())
 
-    if file_size in _ORIGINAL_OF.values():
+    tracks_owners = _tracks_owners(file_size)
+    if tracks_owners and file_size in photo_ownership.ORIGINALS:
         _move_original(photo, file_size, photo_path, taken)
 
-    if check_photo_exists(photo, file_size, photo_path):
+    # Check if photo already exists with correct size
+    if _is_backed_up(photo, file_size, photo_path, taken):
         _own(photo, file_size, photo_path, files, photo_index.current())
         return None
 
@@ -465,12 +488,9 @@ def collect_download_task(
     in_flight_collision = False
     if is_non_unique and claimed_paths is not None:
         in_flight_collision = photo_path in claimed_paths
-    if file_size in _ORIGINAL_OF and _is_own_older_edit(photo, file_size, photo_path, taken):
-        # Replaced in place once the new edit has arrived; kept until then.
-        if files is not None:
-            with files_lock:
-                files.add(photo_path)
-    elif is_non_unique and (os.path.isfile(photo_path) or in_flight_collision):
+    # This photo's own older edit is not a collision: the download replaces it.
+    replaces_edit = tracks_owners and not taken(photo_path) and photo_ownership.is_own_edit(photo, photo_path)
+    if is_non_unique and not replaces_edit and (os.path.isfile(photo_path) or in_flight_collision):
         # Protect the file we are stepping around. This branch exists to
         # "preserve both photos", but obsolete-file cleanup deletes anything
         # absent from ``files`` -- so without this the run writes the suffix
@@ -490,16 +510,18 @@ def collect_download_task(
             photo, file_size, "metadata",
         )
         photo_path = normalize_file_path(os.path.join(suffix_folder, suffix_basename))
-        if file_size in _ORIGINAL_OF.values():
+        if tracks_owners and file_size in photo_ownership.ORIGINALS:
             _move_original(photo, file_size, photo_path, taken)
         LOGGER.info(
             f"Filename collision for {photo.filename} (id={photo.id}); "
             f"using suffix path {photo_path} to preserve both photos.",
         )
-        if check_photo_exists(photo, file_size, photo_path):
+        if _is_backed_up(photo, file_size, photo_path, taken):
             _own(photo, file_size, photo_path, files, photo_index.current())
             return None
 
+    if tracks_owners and files is not None:
+        _keep_until_replaced(photo, file_size, photo_path, files)
     if claimed_paths is not None:
         claimed_paths.add(photo_path)
 
@@ -531,6 +553,8 @@ def _own(photo, file_size: str, path: str, files: set[str] | None, recorder=None
 
 def _claim_owned(task_info: DownloadTaskInfo) -> None:
     """Record the task's path as owned once its write (or hardlink) succeeded."""
+    if _tracks_owners(task_info.file_size):
+        photo_ownership.note(task_info.photo, task_info.file_size, task_info.photo_path)
     _own(
         task_info.photo,
         task_info.file_size,
@@ -553,6 +577,12 @@ def execute_download_task(task_info: DownloadTaskInfo) -> bool:
     LOGGER.debug(f"[Thread] Starting processing of {task_info.photo_path}")
 
     try:
+        # An edit replaces only this photo's older edit, whose note stays true enough
+        # until the new one is written: it has to, for when the download fails.
+        if _tracks_owners(task_info.file_size) and (
+            task_info.file_size in photo_ownership.ORIGINALS or not os.path.isfile(task_info.photo_path)
+        ):
+            photo_ownership.forget(task_info.photo_path)
         # Try hardlink first if source exists
         if task_info.hardlink_source:
             if create_hardlink(task_info.hardlink_source, task_info.photo_path):
