@@ -11,6 +11,8 @@ from src import photo_cleanup_utils, photo_download_manager, photo_ownership
 from src.album_sync_orchestrator import _collect_photo_download_tasks
 from src.photo_download_manager import execute_download_task
 from src.photo_path_utils import set_edits_only_for, set_preserve_originals_as_bak
+from src.shared_albums import photo_index
+from src.shared_albums.photo_index import PhotoIndex, Recorder
 from tests.test_edited_live_photos import LivePhoto, Video, folder, run  # noqa: F401 - folder is a fixture
 from tests.test_edits_take_the_main_name import HEIC, JPEG, Photo, fingerprint, ledger, on_disk  # noqa: F401 - fixture
 
@@ -24,6 +26,7 @@ class Crash(BaseException):
 def restart():
     """What the app remembers after a restart is only what it wrote down."""
     photo_ownership._entries_by_path.clear()
+    photo_ownership._unwritable.clear()
 
 
 def still(photo_id, original, edit=None, seconds=0):
@@ -258,6 +261,114 @@ def test_without_a_known_fingerprint_nothing_is_moved_and_nothing_is_lost(folder
     assert b"AAAA" in on_disk(folder).values()
     run(folder, photo, clean=True)
     assert {b"AAAA", b"EDIT"} <= set(on_disk(folder).values())
+
+
+@kinds
+def test_an_original_nobody_can_vouch_for_is_kept_until_it_arrives_again(folder, make):  # noqa: F811
+    """A revert cannot move the hidden original without proof, and the download fails."""
+    photo = make("A", b"AAAA", b"EDIT")
+    for name in ("resOriginalFingerprint", "resOriginalVidComplFingerprint"):
+        photo._master_record["fields"][name] = None
+    run(folder, photo, clean=True)
+    change(photo, None)
+    version = "live_video_original" if make is movie else "original"
+    for _ in range(2):
+        assert version in run(folder, photo, fail=["live_video_original", "original"], clean=True)[1]
+        assert b"AAAA" in on_disk(folder).values()
+    run(folder, photo, clean=True)
+    run(folder, photo, clean=True)
+    assert b"AAAA" in {content for name, content in on_disk(folder).items() if not name.endswith(".bak")}
+
+
+def locked(path):
+    """The ledger can be read but not written, as on a full or read-only disk."""
+
+    def fake(file, mode="r", *args, **kwargs):
+        if str(file) == str(path) and mode == "a":
+            raise PermissionError("read-only")
+        return open(file, mode, *args, **kwargs)
+
+    return patch.object(photo_ownership, "open", fake, create=True)
+
+
+@kinds
+@pytest.mark.parametrize("edit", [b"EDIT", b"longer edit"])
+def test_while_the_ledger_cannot_be_written_nothing_is_renamed_or_replaced(folder, ledger, make, edit):  # noqa: F811
+    main = "IMG_1.MOV" if make is movie else "IMG_1.HEIC"
+    photo = make("B", b"ORIG")
+    run(folder, photo, clean=True)
+    change(photo, edit)
+    with locked(ledger), patch.object(photo_ownership.LOGGER, "warning") as warning:
+        for _ in range(2):
+            run(folder, photo, clean=True)
+            assert on_disk(folder)[main] == b"ORIG"
+    assert warning.call_count == 1
+    restart()
+    change(photo, None)
+    run(folder, photo, clean=True)
+    assert on_disk(folder)[main] == b"ORIG"
+
+    change(photo, edit)
+    run(folder, photo, clean=True)
+    before = on_disk(folder)
+    assert before[main] == edit
+    change(photo, None)
+    with locked(ledger):
+        assert run(folder, photo, clean=True)[1] == []
+    assert on_disk(folder) == before  # the revert waits
+    restart()
+    run(folder, photo, clean=True)
+    assert on_disk(folder)[main] == b"ORIG"
+
+
+@pytest.mark.parametrize("there", [True, False], ids=["replaces the edit", "name with an old note"])
+def test_a_download_waits_when_the_old_note_cannot_be_dropped(folder, ledger, there):  # noqa: F811
+    photo = still("B", b"ORIG", b"EDIT")
+    run(folder, photo)
+    (folder.path / "IMG_1.HEIC.original.bak").unlink()
+    if not there:
+        (folder.path / "IMG_1.HEIC").unlink()
+    before = on_disk(folder)
+    photo.edit(None)
+    recorder = Recorder(PhotoIndex("unused"), root=str(folder.path))
+    recorder.set_library("SharedSync-1")
+    with locked(ledger), photo_index.recording(recorder), patch.object(recorder, "note_failure") as failure:
+        assert refused(folder, photo)
+    assert failure.called
+    with locked(ledger):
+        assert refused(folder, photo)
+    assert on_disk(folder) == before
+    run(folder, photo, clean=True)
+    assert on_disk(folder) == {"IMG_1.HEIC": b"ORIG"}
+
+
+def refused(folder, photo):  # noqa: F811
+    tasks = _collect_photo_download_tasks(
+        photo, str(folder.root), folder.sizes, None, set(), folder.format, None, set(),
+    )
+    return tasks and not any([execute_download_task(task) for task in tasks])
+
+
+@kinds
+@pytest.mark.parametrize("edit", [b"longer edit", b"EDIT"])
+@pytest.mark.parametrize("reverted", [False, True])
+def test_with_the_setting_removed_a_hidden_original_stays_until_the_visible_one_is_there(
+    folder, make, edit, reverted,  # noqa: F811
+):
+    photo = make("A", b"ORIG", edit)
+    run(folder, photo)
+    set_preserve_originals_as_bak(False)
+    folder.sizes = ["original", "live_video_original"]
+    if reverted:
+        change(photo, None)
+    for _ in range(2):
+        run(folder, photo, fail=folder.sizes, clean=True)
+        assert b"ORIG" in on_disk(folder).values()
+    for _ in range(2):
+        run(folder, photo, clean=True)
+        assert b"ORIG" in on_disk(folder).values()
+    if len(edit) != len(b"ORIG"):  # with one size the edit passes for the original, as ever, so both stay
+        assert not any(name.endswith(".bak") for name in on_disk(folder))
 
 
 def test_a_photo_with_a_new_id_keeps_its_file(folder):  # noqa: F811

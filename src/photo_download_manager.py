@@ -180,7 +180,7 @@ def _tracks_owners(file_size: str) -> bool:
     return preserves_originals_as_bak() and file_size in photo_ownership.ORIGINALS | photo_ownership.EDITS
 
 
-def _move_original(photo, file_size: str, path: str, taken: Callable[[str], bool]) -> None:
+def _move_original(photo, file_size: str, path: str, taken: Callable[[str], bool]) -> str | None:
     """Rename an original already on disk to ``path`` when only its ``.original.bak`` ending changed.
 
     A photo gains the ending when it is edited and loses it when the edit is
@@ -188,11 +188,14 @@ def _move_original(photo, file_size: str, path: str, taken: Callable[[str], bool
     local copy out of obsolete cleanup's reach. Only a file whose contents are
     this original is moved, and only onto a free name or this photo's own edit.
     ``taken`` says whether this pass has given a path to another photo.
+
+    Returns where the original still is when it could not be moved, because the
+    ledger cannot be written.
     """
     from src.photo_file_utils import check_photo_exists
 
     if taken(path) or (os.path.isfile(path) and not photo_ownership.is_own_edit(photo, path)):
-        return  # already this original, another photo's file, or nobody knows whose
+        return None  # already this original, another photo's file, or nobody knows whose
     for old in _original_paths(photo, file_size, os.path.dirname(path)):
         if (
             old != path
@@ -200,11 +203,13 @@ def _move_original(photo, file_size: str, path: str, taken: Callable[[str], bool
             and check_photo_exists(photo, file_size, old)
             and photo_ownership.is_proven(photo, file_size, old)
         ):
+            if not photo_ownership.forget(path):
+                return old
             LOGGER.info(f"Renaming {old} -> {path}")
-            photo_ownership.forget(path)
             os.replace(old, path)
             photo_ownership.note(photo, file_size, path)
-            return
+            return None
+    return None
 
 
 def _keep_until_replaced(photo, file_size: str, path: str, files: set[str]) -> None:
@@ -220,6 +225,24 @@ def _keep_until_replaced(photo, file_size: str, path: str, files: set[str]) -> N
         keep |= {other for other in others if check_photo_exists(photo, file_size, other)}
     with files_lock:
         files |= keep
+
+
+def _keep_hidden_original(photo, file_size: str, path: str, files: set[str] | None) -> None:
+    """With ``preserve_originals_as_bak`` turned off again: keep ``.original.bak`` until ``path`` is that original.
+
+    Cleanup would delete it as a leftover, but the download that replaces it can
+    fail, and a file of the right size at ``path`` can be the edit. Costs nothing
+    but a look when there is no ``.original.bak``.
+    """
+    from src.photo_file_utils import check_photo_exists
+
+    if files is None or preserves_originals_as_bak() or file_size not in photo_ownership.ORIGINALS:
+        return
+    paths = _original_paths(photo, file_size, os.path.dirname(path))
+    hidden = {p for p in paths if p.endswith(ORIGINAL_BAK) and check_photo_exists(photo, file_size, p)}
+    if hidden and not photo_ownership.is_proven(photo, file_size, path):
+        with files_lock:
+            files |= hidden
 
 
 def _move_master_named_edit(photo, file_size: str, folder: str, path: str) -> None:
@@ -455,11 +478,13 @@ def collect_download_task(
         return path in (files or ()) or path in (claimed_paths or ())
 
     tracks_owners = _tracks_owners(file_size)
+    stuck = None
     if tracks_owners and file_size in photo_ownership.ORIGINALS:
-        _move_original(photo, file_size, photo_path, taken)
+        stuck = _move_original(photo, file_size, photo_path, taken)
 
     # Check if photo already exists with correct size
     if _is_backed_up(photo, file_size, photo_path, taken):
+        _keep_hidden_original(photo, file_size, photo_path, files)
         _own(photo, file_size, photo_path, files, photo_index.current())
         return None
 
@@ -490,7 +515,7 @@ def collect_download_task(
         in_flight_collision = photo_path in claimed_paths
     # This photo's own older edit is not a collision: the download replaces it.
     replaces_edit = tracks_owners and not taken(photo_path) and photo_ownership.is_own_edit(photo, photo_path)
-    if is_non_unique and not replaces_edit and (os.path.isfile(photo_path) or in_flight_collision):
+    if not stuck and is_non_unique and not replaces_edit and (os.path.isfile(photo_path) or in_flight_collision):
         # Protect the file we are stepping around. This branch exists to
         # "preserve both photos", but obsolete-file cleanup deletes anything
         # absent from ``files`` -- so without this the run writes the suffix
@@ -511,17 +536,22 @@ def collect_download_task(
         )
         photo_path = normalize_file_path(os.path.join(suffix_folder, suffix_basename))
         if tracks_owners and file_size in photo_ownership.ORIGINALS:
-            _move_original(photo, file_size, photo_path, taken)
+            stuck = _move_original(photo, file_size, photo_path, taken)
         LOGGER.info(
             f"Filename collision for {photo.filename} (id={photo.id}); "
             f"using suffix path {photo_path} to preserve both photos.",
         )
         if _is_backed_up(photo, file_size, photo_path, taken):
+            _keep_hidden_original(photo, file_size, photo_path, files)
             _own(photo, file_size, photo_path, files, photo_index.current())
             return None
 
     if tracks_owners and files is not None:
         _keep_until_replaced(photo, file_size, photo_path, files)
+    if stuck:
+        _own(photo, file_size, stuck, files, photo_index.current())
+        return None
+    _keep_hidden_original(photo, file_size, photo_path, files)
     if claimed_paths is not None:
         claimed_paths.add(photo_path)
 
@@ -579,10 +609,16 @@ def execute_download_task(task_info: DownloadTaskInfo) -> bool:
     try:
         # An edit replaces only this photo's older edit, whose note stays true enough
         # until the new one is written: it has to, for when the download fails.
-        if _tracks_owners(task_info.file_size) and (
-            task_info.file_size in photo_ownership.ORIGINALS or not os.path.isfile(task_info.photo_path)
+        occupied = os.path.isfile(task_info.photo_path)
+        if (
+            _tracks_owners(task_info.file_size)
+            and (task_info.file_size in photo_ownership.ORIGINALS or not occupied)
+            and not photo_ownership.forget(task_info.photo_path)
+            and (occupied or photo_ownership.is_mentioned(task_info.photo_path))
         ):
-            photo_ownership.forget(task_info.photo_path)
+            if task_info.recorder is not None:
+                task_info.recorder.note_failure()
+            return False  # the old note would speak for the new file; a name without one is safe to use
         # Try hardlink first if source exists
         if task_info.hardlink_source:
             if create_hardlink(task_info.hardlink_source, task_info.photo_path):

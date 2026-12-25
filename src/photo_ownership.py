@@ -35,6 +35,7 @@ ORIGINALS = frozenset({"original", "live_video_original"})
 _FILENAME = ".photo-files.jsonl"
 _LOCK = threading.Lock()
 _entries_by_path: dict[str, dict[str, list]] = {}
+_unwritable: set[str] = set()  # ledgers the log already complained about
 
 # What Apple hashes in front of a file's bytes, and the byte it puts before the digest.
 _SALT = b"com.apple.XattrObjectSalt\0com.apple.DataObjectSalt\0"
@@ -114,20 +115,27 @@ def _entries(ledger: str) -> dict[str, list]:
     return _entries_by_path[ledger]
 
 
-def _write(path: str, entry: list) -> None:
+def _write(path: str, entry: list) -> bool:
+    """Add a line to the ledger; False, said once in the log, when it cannot be written."""
     ledger = _ledger_path()
     with _LOCK:
         if _entries(ledger).get(path) == entry:
-            return
-        # Before the file: when it cannot be written, this run still knows.
-        _entries(ledger)[path] = entry
+            return True
         try:
             os.makedirs(os.path.dirname(ledger), exist_ok=True)
             with open(ledger, "a", encoding="utf-8") as f:
                 # A line cut short by a crash must not swallow this one.
                 f.write(f"\n{json.dumps([path, *entry])}\n")
         except OSError as e:
-            LOGGER.warning(f"Could not note whose file {path} is: {e!s}")
+            if ledger not in _unwritable:
+                LOGGER.warning(
+                    f"Could not write {ledger}: {e!s}. Until it can be written, no photo file is renamed or replaced.",
+                )
+            _unwritable.add(ledger)
+            return False
+        _unwritable.discard(ledger)
+        _entries(ledger)[path] = entry
+        return True
 
 
 def _stamp(path: str) -> list[int]:
@@ -144,13 +152,15 @@ def note(photo, file_size: str, path: str) -> None:
     _write(path, [*_identity(photo, file_size), *_stamp(path)])
 
 
-def forget(path: str) -> None:
+def forget(path: str) -> bool:
     """Before another file lands on this name: note that whose it is, is not known yet.
 
     If the app stops between writing the file and noting it, the name must not
     be trusted by its size, nor by an old note about the file that had it before.
+    False when that could not be written: then the old note stands, and the file
+    it is about has to stay.
     """
-    _write(path, [])
+    return _write(path, [])
 
 
 def _noted(path: str) -> list | None:
