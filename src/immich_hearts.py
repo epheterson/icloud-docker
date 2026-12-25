@@ -27,12 +27,20 @@ is on, the next pass would set them again), let a running pass finish, then run
 from __future__ import annotations
 
 import json
+import os
 import sys
 from dataclasses import dataclass, field
 
 import requests
 
-from src import config_parser, get_logger, web_signals
+from src import (
+    DEFAULT_CONFIG_FILE_PATH,
+    ENV_CONFIG_FILE_PATH_KEY,
+    config_parser,
+    get_logger,
+    read_config,
+    web_signals,
+)
 from src.shared_albums import atomic_write, photo_index, state_file_path
 
 LOGGER = get_logger()
@@ -204,7 +212,7 @@ def sync_hearts(config: dict) -> None:
     if key is None:
         wanted = [path for path, file in files.items() if file.hearted]
         LOGGER.warning(
-            f"Immich hearts: no API key in {chosen.api_key_file}, so nothing was looked up. "
+            f"Immich hearts: no API key in the file photos.immich.api_key_file names, so nothing was looked up. "
             f"iCloud has {len(wanted)} hearts, {sum(path not in ledger for path in wanted)} not yet carried over.",
         )
         web_signals.record_immich_hearts(problem="no_key")
@@ -329,13 +337,13 @@ def _clear(chosen: Settings, immich: Immich, ledger: dict, unhearted: list[str])
         return 0
     theirs = [path for path in unhearted if ledger[path]["by"] in (THEIRS, CLEARED)]
     settled, ours, gone = _look_up(immich, ledger, [p for p in unhearted if ledger[p]["by"] in (OURS, SETTING)])
-    held = len(ours) if len(ours) > chosen.max_clears else 0
-    if held:
+    held = len(theirs) + len(settled) + len(ours)
+    if held > chosen.max_clears:
         LOGGER.warning(
-            f"Immich hearts: {len(ours)} un-hearted at once is over the limit of {chosen.max_clears}; clearing none. "
+            f"Immich hearts: {held} un-hearted at once is over the limit of {chosen.max_clears}; clearing none. "
             "If they are right, raise photos.immich.max_clears for one pass.",
         )
-        ours = []
+        return held
     if chosen.write:
         ours = _take_back(immich, ledger, ours)
         for path in theirs + settled:
@@ -346,7 +354,7 @@ def _clear(chosen: Settings, immich: Immich, ledger: dict, unhearted: list[str])
         f"Immich hearts: {verb} {len(ours)}, left {len(theirs)} that people changed in Immich, "
         f"{len(gone)} no longer there",
     )
-    return held
+    return 0
 
 
 def _look_up(immich: Immich, ledger: dict, paths: list[str]) -> tuple[list, list, list]:
@@ -398,11 +406,14 @@ def undo(config: dict) -> tuple[int, int]:
     return len(cleared), sum(e["by"] in (OURS, SETTING) for e in ledger.values())
 
 
-if __name__ == "__main__":  # pragma: no cover - python -m src.immich_hearts undo
-    if sys.argv[1:] != ["undo"]:
+def main(args: list[str]) -> None:
+    """``python -m src.immich_hearts undo``, with the config the sync uses."""
+    if args != ["undo"]:
         msg = "usage: python -m src.immich_hearts undo"
         raise SystemExit(msg)
-    from src import read_config
-
-    cleared, left = undo(read_config())
+    cleared, left = undo(read_config(os.environ.get(ENV_CONFIG_FILE_PATH_KEY, DEFAULT_CONFIG_FILE_PATH)))
     print(f"Cleared {cleared} hearts; {left} could not be reached and stay on the list.")  # noqa: T201
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main(sys.argv[1:])

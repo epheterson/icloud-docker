@@ -575,7 +575,7 @@ photos:
 - **New photos** get their heart on the first pass after Immich has scanned the file.
 - **Who sees it:** an Immich favorite belongs to the account that owns the photo. Other Immich users don't see it.
 - **Nothing flows back:** a favorite set in Immich does not reach iCloud.
-- **To undo,** set `hearts: off`, let a running pass finish, then run `python -m src.immich_hearts undo` in the container. It clears only the favorites this app set, using the list in `/config/immich-hearts.json`.
+- **To undo,** set `hearts: off`, let a running pass finish, then run `docker exec icloud su-exec abc python -m src.immich_hearts undo`. It clears only the favorites this app set, using the list in `/config/immich-hearts.json`.
 
 ### Streaming Album Enumeration (Memory Optimization)
 

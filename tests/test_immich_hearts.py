@@ -260,6 +260,44 @@ def test_undo_clears_exactly_what_we_set(immich):
         immich_hearts.undo({})
 
 
+def test_a_bad_listing_does_not_forget_what_someone_cleared(immich):
+    names = [f"P{n}" for n in range(immich_hearts.MAX_CLEARS + 1)]
+    for name in names:
+        immich.add(f"{name}.HEIC")
+    icloud(dict.fromkeys(names, True))
+    immich_hearts.sync_hearts(config(immich))
+    immich.add("P0.HEIC", False)
+    immich_hearts.sync_hearts(config(immich))
+    before = ledger()
+    icloud(dict.fromkeys(names, False))
+    immich_hearts.sync_hearts(config(immich))
+    assert ledger() == before
+    icloud(dict.fromkeys(names, True))
+    immich_hearts.sync_hearts(config(immich))
+    assert "P0.HEIC" not in immich.hearted()
+
+
+def test_the_undo_command_reads_the_config_the_sync_uses(immich, monkeypatch, capsys):
+    immich.add("A.HEIC")
+    icloud({"A": True})
+    immich_hearts.sync_hearts(config(immich))
+    path = immich.dir / "elsewhere.yaml"
+    path.write_text(json.dumps({"app": {"credentials": {"username": "me@example.com"}}, **config(immich, "off")}))
+    monkeypatch.setenv("ENV_CONFIG_FILE_PATH", str(path))
+    immich_hearts.main(["undo"])
+    assert "Cleared 1 hearts" in capsys.readouterr().out
+    assert immich.hearted() == []
+    with pytest.raises(SystemExit, match="usage"):
+        immich_hearts.main([])
+
+
+def test_a_key_pasted_as_the_file_name_is_not_logged(immich, caplog):
+    icloud({"A": True})
+    immich_hearts.sync_hearts(config(immich, api_key_file="pasted-key"))
+    assert "no API key" in caplog.text
+    assert "pasted-key" not in caplog.text
+
+
 def test_no_key_only_counts(immich, caplog):
     icloud({"A": True, "B": False})
     immich_hearts.sync_hearts(config(immich, api_key_file=str(immich.dir / "none")))
