@@ -13,7 +13,7 @@ cleared in Immich is not put back.
         url: http://immich.example:2283
         folder: /photos                  # Immich's path of the photos destination
         api_key_file: /config/immich_api_key   # needs asset.read and asset.update
-        limit: 1                         # optional: set at most this many hearts in all, for a trial
+        only: [2026/12/IMG_1.HEIC]       # optional: set hearts only on these files, for a trial
         max_clears: 50                   # optional: more un-hearts than this at once clears none
 
 A dry run only reads. Without a key it can still count the hearts in iCloud.
@@ -41,12 +41,11 @@ SHARED_LIBRARY_PREFIX = "SharedSync-"
 # More un-hearts than this in one run looks like a bad listing, not a person.
 MAX_CLEARS = 50
 _BATCH = 200
-_PROBE = 10
 _TIMEOUT = 60
 
 # Ledger values: we set it, someone set it in Immich, we set it and someone
-# cleared it there, or we were about to set it when the run stopped (so the next
-# run sets it again).
+# cleared it there, or our write to it may not have finished (so the next run
+# does what iCloud says now).
 OURS, THEIRS, CLEARED, SETTING = "ours", "theirs", "cleared", "setting"
 
 
@@ -58,7 +57,7 @@ class Settings:
     url: str
     folder: str
     api_key_file: str
-    limit: int | None
+    only: list[str] | None
     max_clears: int
 
 
@@ -74,21 +73,20 @@ def settings(config: dict, *, undo: bool = False) -> Settings | None:
     # YAML reads a bare ``on`` as true and ``off`` as false.
     if mode in (None, False, "off") and not (undo and isinstance(raw, dict)):
         return None
-    limit, max_clears = (raw.get(k) if isinstance(raw, dict) else None for k in ("limit", "max_clears"))
-    usable = mode in (None, False, "off", True, "on", "dry_run") and raw.get("url") and raw.get("folder")
-    if not usable or any(n is not None and (type(n) is not int or n < 0) for n in (limit, max_clears)):
-        LOGGER.warning(
-            "photos.immich_hearts needs mode (on, dry_run or off), url and folder, "
-            "and whole numbers for limit and max_clears; leaving it off.",
-        )
+    if mode not in (None, False, "off", True, "on", "dry_run") or not raw.get("url") or not raw.get("folder"):
+        LOGGER.warning("photos.immich_hearts needs mode (on, dry_run or off), url and folder; leaving it off.")
+        return None
+    only, max_clears = raw.get("only"), raw.get("max_clears", MAX_CLEARS)
+    if not isinstance(only, list | None) or type(max_clears) is not int:
+        LOGGER.warning("photos.immich_hearts: only is a list of files and max_clears a number; leaving it off.")
         return None
     return Settings(
         write=mode in (True, "on"),
         url=str(raw["url"]).rstrip("/"),
         folder=str(raw["folder"]).rstrip("/"),
         api_key_file=str(raw.get("api_key_file") or "/config/immich_api_key"),
-        limit=limit,
-        max_clears=MAX_CLEARS if max_clears is None else max_clears,
+        only=only,
+        max_clears=max_clears,
     )
 
 
@@ -132,11 +130,8 @@ class Immich:
         for batch in _batches(ids):
             if self._put(batch, value):
                 accepted.update(batch)
-                continue
-            tried = {i for i in batch[:_PROBE] if self._put([i], value)}
-            if tried:  # none of the first few: not worth asking for each of the rest
-                tried.update(i for i in batch[_PROBE:] if self._put([i], value))
-            accepted |= tried
+            else:
+                accepted.update(i for i in batch if self._put([i], value))
         return accepted
 
     def _put(self, ids: list[str], value: bool) -> bool:
@@ -226,12 +221,20 @@ def _is_unhearted(path: str, entry: dict, files: dict[str, _File], hearts: dict[
 
 def _set(chosen: Settings, immich: Immich, ledger: dict, files: dict[str, _File]) -> None:
     """Heart the hearted photos that Immich does not have hearted yet."""
-    moved: dict[str, list[str]] = {}
+    before: dict[str, list[dict]] = {}
     for path, entry in ledger.items():
-        if path not in files and entry["by"] in (OURS, CLEARED):
-            for photo in entry["photos"]:
-                moved.setdefault(photo, []).append(entry["asset"])
-    room = None if chosen.limit is None else chosen.limit - sum(e["by"] != THEIRS for e in ledger.values())
+        for photo in entry["photos"]:
+            if path not in files or photo not in files[path].photos:
+                before.setdefault(photo, []).append(entry)
+
+    def was_cleared(photos: list[str]) -> bool:
+        """Whether someone cleared the heart of one of these photos under an earlier file name."""
+        for entry in [entry for photo in photos for entry in before.get(photo, ())]:
+            hearted = immich.is_hearted(entry["asset"])
+            if (entry["by"] == CLEARED and not hearted) or (entry["by"] != SETTING and hearted is False):
+                return True
+        return False
+
     done = already = missing = cleared = held = refused = 0
     for batch in _batches([path for path, file in files.items() if file.hearted]):
         found = immich.find([f"{chosen.folder}/{path}" for path in batch])
@@ -242,49 +245,51 @@ def _set(chosen: Settings, immich: Immich, ledger: dict, files: dict[str, _File]
                 missing += 1  # Immich has not scanned it yet, or has it in the trash; the next run asks again
                 continue
             photos, entry = files[path].photos, ledger.get(path)
-            # A new asset at a known path is a new photo to Immich.
+            # A new asset at a known path is a new photo to Immich, and another photo may reuse a file name.
             known = entry is not None and entry["asset"] == asset["id"]
+            if known and entry["by"] != SETTING and not asset["isFavorite"]:
+                known = bool(set(photos) & set(entry["photos"]))
             if known and entry["by"] != SETTING:
                 by = entry["by"]
-                if by == OURS and not asset["isFavorite"]:
+                if not asset["isFavorite"]:
                     by = CLEARED
-                elif by == CLEARED and asset["isFavorite"]:
+                elif by == CLEARED:
                     by = THEIRS  # hearted again by hand
             elif asset["isFavorite"] and not known:
                 already += 1
                 by = THEIRS
-            elif not known and any(immich.is_hearted(old) is False for p in photos for old in moved.get(p, ())):
+            elif not known and was_cleared(photos):
                 cleared += 1  # someone cleared it under its old name
                 by = CLEARED
-            elif not known and room is not None and room <= 0:
+            elif chosen.only is not None and path not in chosen.only:
                 held += 1
                 continue
             else:
-                if room is not None and not known:
-                    room -= 1
                 by = SETTING
             fresh = {"asset": asset["id"], "by": by, "photos": photos}
             changed |= fresh != entry
             if by == SETTING:
-                new[path] = fresh
+                new[path] = fresh, entry
             if chosen.write:
                 ledger[path] = fresh
         done += len(new)
         if chosen.write and changed:
             _save_ledger(ledger)
         if chosen.write and new:
-            accepted = immich.heart([e["asset"] for e in new.values()], True)
-            for path, entry in new.items():
-                if entry["asset"] in accepted:
-                    entry["by"] = OURS
-                else:
-                    refused += 1
-                    del ledger[path]
+            accepted = immich.heart([fresh["asset"] for fresh, _ in new.values()], True)
+            for path, (fresh, entry) in new.items():
+                if fresh["asset"] in accepted:
+                    fresh["by"] = OURS
+                    continue
+                refused += 1
+                del ledger[path]
+                if entry is not None and entry["asset"] != fresh["asset"]:
+                    ledger[path] = entry
             _save_ledger(ledger)
     verb = "set" if chosen.write else "would set"
     LOGGER.info(
         f"Immich hearts: {verb} {done - refused}, {already} already hearted, {missing} not in Immich now, "
-        f"{cleared} cleared there before a rename, {held} over the limit, {refused} refused",
+        f"{cleared} cleared there before a rename, {held} not on the list, {refused} refused",
     )
 
 
@@ -292,8 +297,8 @@ def _clear(chosen: Settings, immich: Immich, ledger: dict, unhearted: list[str])
     """Clear the hearts this step set whose photo is no longer hearted in iCloud."""
     if not unhearted:
         return
-    theirs = [path for path in unhearted if ledger[path]["by"] == THEIRS]
-    settled, ours, waiting = _look_up(chosen, immich, ledger, [p for p in unhearted if ledger[p]["by"] != THEIRS])
+    theirs = [path for path in unhearted if ledger[path]["by"] in (THEIRS, CLEARED)]
+    settled, ours, gone = _look_up(immich, ledger, [p for p in unhearted if ledger[p]["by"] in (OURS, SETTING)])
     if len(ours) > chosen.max_clears:
         LOGGER.warning(
             f"Immich hearts: {len(ours)} un-hearted at once is over the limit of {chosen.max_clears}; clearing none. "
@@ -307,37 +312,42 @@ def _clear(chosen: Settings, immich: Immich, ledger: dict, unhearted: list[str])
         _save_ledger(ledger)
     verb = "cleared" if chosen.write else "would clear"
     LOGGER.info(
-        f"Immich hearts: {verb} {len(ours)}, left {len(theirs)} that Immich had already, "
-        f"{len(waiting)} not in Immich now",
+        f"Immich hearts: {verb} {len(ours)}, left {len(theirs)} that people changed in Immich, "
+        f"{len(gone)} no longer there",
     )
 
 
-def _look_up(chosen: Settings, immich: Immich, ledger: dict, paths: list[str]) -> tuple[list, list, list]:
-    """Sort our hearts into: nothing left to clear, to clear, and not in Immich now (trashed or offline)."""
-    found = immich.find([f"{chosen.folder}/{path}" for path in paths])
-    settled, ours, waiting = [], [], []
+def _look_up(immich: Immich, ledger: dict, paths: list[str]) -> tuple[list, list, list]:
+    """Sort our hearts into: already cleared by someone, still there, and gone from Immich.
+
+    Asked by asset, not by path, so one in the trash or offline is reached too.
+    """
+    settled, ours, gone = [], [], []
     for path in paths:
-        asset = found.get(f"{chosen.folder}/{path}")
-        if asset is None:
-            waiting.append(path)
-        elif asset["id"] == ledger[path]["asset"] and asset["isFavorite"] and ledger[path]["by"] != CLEARED:
-            ours.append(path)
-        else:
-            settled.append(path)
-    return settled, ours, waiting
+        hearted = immich.is_hearted(ledger[path]["asset"])
+        (gone if hearted is None else ours if hearted else settled).append(path)
+    return settled, ours, gone
 
 
 def _take_back(immich: Immich, ledger: dict, paths: list[str]) -> list[str]:
     """Clear these hearts and forget them. One Immich refuses stays in the ledger. Returns the cleared."""
+    for path in paths:
+        ledger[path]["by"] = SETTING
+    _save_ledger(ledger)
     accepted = immich.heart([ledger[path]["asset"] for path in paths], False)
     cleared = [path for path in paths if ledger[path]["asset"] in accepted]
+    for path in paths:
+        ledger[path]["by"] = OURS
     for path in cleared:
         del ledger[path]
     return cleared
 
 
 def undo(config: dict) -> tuple[int, int]:
-    """Clear every heart this step set. Returns how many, and how many Immich does not have now."""
+    """Clear every heart this step set. Returns how many, and how many it could not reach.
+
+    What people changed in Immich stays on record, so turning the step on again respects it.
+    """
     chosen = settings(config, undo=True)
     if chosen and chosen.write:
         msg = "Set photos.immich_hearts.mode to off or dry_run first, or the next pass sets the hearts again."
@@ -348,12 +358,12 @@ def undo(config: dict) -> tuple[int, int]:
         raise SystemExit(msg)
     ledger = _load_ledger()
     immich = Immich(chosen.url, key)
-    settled, ours, _ = _look_up(chosen, immich, ledger, [p for p, e in ledger.items() if e["by"] != THEIRS])
+    settled, ours, _ = _look_up(immich, ledger, [p for p, e in ledger.items() if e["by"] in (OURS, SETTING)])
     cleared = _take_back(immich, ledger, ours)
     for path in settled:
-        del ledger[path]
+        ledger[path]["by"] = CLEARED
     _save_ledger(ledger)
-    return len(cleared), sum(e["by"] != THEIRS for e in ledger.values())
+    return len(cleared), sum(e["by"] in (OURS, SETTING) for e in ledger.values())
 
 
 if __name__ == "__main__":  # pragma: no cover - python -m src.immich_hearts undo
