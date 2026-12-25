@@ -32,6 +32,7 @@ The config system is a pure data layer — it does NOT perform sync operations, 
 | `get_photos_filename_format(config)` | `metadata` (legacy) or `simple` plain names (default `metadata`) |
 | `get_photos_file_format(config)` / `get_photos_variant_separator(config)` | Single `${photo.*}` template for all versions + variant separator |
 | `get_photos_shared_albums(config)` | `SharedAlbumsConfig(exclude)` when `photos.shared_albums` is `true` or `{exclude: [...]}`, else `None` (default off) |
+| `immich_hearts.settings(config)` | `Settings` when `photos.immich` has `url`, `folder` and `hearts: on` or `dry_run`, else `None` (default off). Optional: `api_key_file`, `libraries`, `only`, `max_clears` |
 | `get_photos_preserve_originals_as_bak(config)` | Write originals of edited photos as `*.original.bak` (default false) |
 | `get_photos_fallback_to_original(config)` | Download `original` when a requested version is absent (default false); `live_video_*` never falls back |
 | `get_web_ui_enabled(config)` | Check if web UI is enabled |

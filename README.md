@@ -259,6 +259,12 @@ photos:
   use_hardlinks: false # Optional, default false. If true and all_albums is true, create hard links for duplicate photos instead of separate copies. Saves storage space.
   folder_format: "%Y/%m" # optional, if set put photos in subfolders according to format. Format cheatsheet - https://strftime.org
   # shared_albums: true # Optional, default false. Back up every Shared Album you see into "<photos destination>/Shared Albums/<Album>/" with a "<Album>.json" manifest beside it. Or {exclude: ["Album name"]} to skip some. Albums are saved as Apple stores them (photos about 2048 px, videos 720p); photos you added yourself are in your library at full size.
+  # immich: # Optional, default off. Carry iCloud hearts into Immich as favorites. See "Hearts into Immich" in the README.
+  #   url: http://immich.example:2283
+  #   folder: /photos # Where Immich sees your photos destination
+  #   api_key_file: /config/immich_api_key # A file holding an Immich API key with asset.read and asset.update
+  #   hearts: dry_run # dry_run only counts; on sets them; off
+  #   libraries: [PrimarySync] # Optional. Only these iCloud libraries; default all
   # enumeration_chunk_size: 1000 # Optional, default 1000. Photos buffered per streaming chunk. Lower = lower peak memory on huge libraries, slightly more per-chunk overhead.
   # Optional: refuse to sync if a marker file is missing in the destination.
   # require_mount_marker: false
@@ -544,6 +550,32 @@ Shared Albums needs an iCloudPy that provides `shared_albums`; with an older one
 When you save an album photo to a library, the album copy is replaced by the library original on a later cycle (through the recycle bin if you use one), and the manifest points at the library file. An edited library photo never replaces the album copy, because the album shows the edit and the library backup keeps the original. Photos that are probably the same but share no name or exact time are compared by how they look (Pillow, included in the image); without Pillow, those photos are kept as separate copies.
 
 While this is on, the photo pass also writes `photo-index.json` beside the other state files in `/config`, a list of your library photos used to recognise album photos you already have. It reads no files and adds no network calls.
+
+### Hearts into Immich
+
+If [Immich](https://immich.app) shows the folder this app writes (as an external library), the photos you heart in iCloud can become favorites there. After each photo pass the app finds every hearted photo in Immich by its exact file path and sets the favorite.
+
+1. In Immich, signed in as the account that owns the external library, create an API key with only the `asset.read` and `asset.update` permissions. Save it to a file in your `/config` folder that only the container's user can read.
+2. Add the settings below with `hearts: dry_run` and let a photo pass finish. It changes nothing; the Photos card and the log say how many hearts would be set.
+3. When the count looks right, set `hearts: on`.
+
+```yaml
+photos:
+  immich:
+    url: http://immich.example:2283
+    folder: /photos                        # where Immich sees your photos destination
+    api_key_file: /config/immich_api_key
+    hearts: dry_run                        # dry_run, on or off
+    # libraries: [PrimarySync]             # only these iCloud libraries; default all
+    # only: ["2026/12/IMG_1.HEIC"]         # try it on these files first
+    # max_clears: 50                       # more removed hearts than this in one pass removes none
+```
+
+- **Removing a heart in iCloud** removes the favorite, but only one this app set. Favorites you add in Immich are never touched, and one you remove in Immich is not put back.
+- **New photos** get their heart on the first pass after Immich has scanned the file.
+- **Who sees it:** an Immich favorite belongs to the account that owns the photo. Other Immich users don't see it.
+- **Nothing flows back:** a favorite set in Immich does not reach iCloud.
+- **To undo,** set `hearts: off`, let a running pass finish, then run `python -m src.immich_hearts undo` in the container. It clears only the favorites this app set, using the list in `/config/immich-hearts.json`.
 
 ### Streaming Album Enumeration (Memory Optimization)
 

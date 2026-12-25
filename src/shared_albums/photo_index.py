@@ -18,7 +18,7 @@ import json
 import os
 import threading
 from dataclasses import asdict, dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from src import get_logger
 from src.photo_path_utils import _EDIT_RENDITION_PREFIXES, LIVE_VIDEO_EDIT, photo_has_edit
@@ -76,6 +76,15 @@ class Entry:
     favorite: bool | None = None
 
 
+class Heart(NamedTuple):
+    """One library photo, its visible file, and whether it is hearted."""
+
+    library: str
+    asset_id: str
+    path: str
+    hearted: bool
+
+
 class PhotoIndex:
     """Library photos by capture second and by fingerprint."""
 
@@ -110,18 +119,14 @@ class PhotoIndex:
         ):
             found[:] = [new if e is old else e for e in found]
 
-    def hearts(self, library_prefix: str) -> dict[str, tuple[str, bool]]:
-        """Each photo's path and whether it is hearted, by id.
-
-        Only libraries whose name starts with ``library_prefix`` and whose last pass
-        was complete, and only photos whose heart that pass read.
-        """
-        hearts: dict[str, tuple[str, bool]] = {}
+    def hearts(self) -> list[Heart]:
+        """Every photo whose heart the last pass read, from libraries that pass completed."""
+        hearts = []
         for (library, asset_id), found in self._by_asset.items():
             read = [e for e in found if e.variant == ORIGINAL and e.favorite is not None]
-            if read and library in self._complete and library.startswith(library_prefix):
+            if read and library in self._complete:
                 visible = next((e for e in found if e.variant == EDIT), read[0])
-                hearts[asset_id] = (visible.path, any(e.favorite for e in read))
+                hearts.append(Heart(library, asset_id, visible.path, any(e.favorite for e in read)))
         return hearts
 
     def edit_paths(self) -> set[str]:
@@ -217,7 +222,7 @@ class Recorder:
         Args:
             index: Index to fill
             root: Photos destination; recorded paths are stored relative to it
-            hearts: Record which photos are favorites, for ``photos.immich_hearts``
+            hearts: Record which photos are favorites, for ``photos.immich``
         """
         self.index = index
         self.root = root

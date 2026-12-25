@@ -296,6 +296,19 @@ def record_shared_albums(*, albums: int, new: int, failed: int) -> None:
 
 
 @_locked
+def record_immich_hearts(**result: Any) -> None:
+    """Remember the last Immich hearts step for the Photos card: its counts, or ``problem`` when it could not run.
+
+    Stored inside the photos record, like the Shared Albums one.
+    """
+    state = _load_state()
+    entry = state.get("photos", {})
+    entry["immich_hearts"] = {**result, "completed_at": time.time()}
+    state["photos"] = entry
+    _save_state(state)
+
+
+@_locked
 def record_photo_change_tokens(tokens: dict[str, str], *, settings: str, indexed: bool = False) -> None:
     """Remember each library's sync token as of the photos pass that just completed.
 

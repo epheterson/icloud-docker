@@ -240,7 +240,7 @@ def _index(photo, folder):
 
 
 def test_the_heart_goes_to_the_visible_file(folder):
-    assert _index(Photo("A", b"o", b"e"), folder).hearts("SharedSync-") == {"A": ("IMG_1.jpeg", True)}
+    assert _index(Photo("A", b"o", b"e"), folder).hearts() == [("SharedSync-1", "A", "IMG_1.jpeg", True)]
 
 
 def test_a_second_edit_runs_the_pass(folder):

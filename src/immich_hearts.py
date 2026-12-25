@@ -1,4 +1,4 @@
-"""Carry iCloud Shared Library hearts into Immich.
+"""Carry iCloud hearts into Immich.
 
 Runs after the photo pass. Immich reads the folder this app writes, so a photo is
 found by its path, never by time or name. A small ledger remembers every heart
@@ -8,17 +8,18 @@ cleared in Immich is not put back.
 .. code-block:: yaml
 
     photos:
-      immich_hearts:
-        mode: dry_run                    # or on; anything else is off
+      immich:
         url: http://immich.example:2283
         folder: /photos                  # Immich's path of the photos destination
         api_key_file: /config/immich_api_key   # needs asset.read and asset.update
+        hearts: dry_run                  # on, dry_run or off
+        libraries: [PrimarySync]         # optional: only these iCloud libraries
         only: [2026/12/IMG_1.HEIC]       # optional: set hearts only on these files, for a trial
         max_clears: 50                   # optional: more un-hearts than this at once clears none
 
 A dry run only reads. Without a key it can still count the hearts in iCloud.
 
-To take back every heart this step set, turn ``mode`` to off or dry_run (while it
+To take back every heart this step set, turn ``hearts`` to off or dry_run (while it
 is on, the next pass would set them again), let a running pass finish, then run
 ``python -m src.immich_hearts undo``.
 """
@@ -31,15 +32,17 @@ from dataclasses import dataclass, field
 
 import requests
 
-from src import config_parser, get_logger
+from src import config_parser, get_logger, web_signals
 from src.shared_albums import atomic_write, photo_index, state_file_path
 
 LOGGER = get_logger()
 
 LEDGER_FILENAME = "immich-hearts.json"
-SHARED_LIBRARY_PREFIX = "SharedSync-"
 # More un-hearts than this in one run looks like a bad listing, not a person.
 MAX_CLEARS = 50
+# Immich answers a lookup of 1000 paths (its limit) about as fast as one of 200;
+# changes go out in smaller calls, which it asks for.
+_FIND_BATCH = 1000
 _BATCH = 200
 _TIMEOUT = 60
 
@@ -51,12 +54,13 @@ OURS, THEIRS, CLEARED, SETTING = "ours", "theirs", "cleared", "setting"
 
 @dataclass(frozen=True)
 class Settings:
-    """The ``photos.immich_hearts`` setting once it is on."""
+    """The ``photos.immich`` settings once hearts are on."""
 
     write: bool
     url: str
     folder: str
     api_key_file: str
+    libraries: list[str] | None
     only: list[str] | None
     max_clears: int
 
@@ -66,25 +70,26 @@ def settings(config: dict, *, undo: bool = False) -> Settings | None:
 
     ``undo`` asks where Immich is even while the step is off.
     """
-    raw = config_parser.get_config_value_or_none(config=config, config_path=["photos", "immich_hearts"])
+    raw = config_parser.get_config_value_or_none(config=config, config_path=["photos", "immich"])
     if not raw:
         return None
-    mode = raw.get("mode") if isinstance(raw, dict) else None
+    mode = raw.get("hearts") if isinstance(raw, dict) else None
     # YAML reads a bare ``on`` as true and ``off`` as false.
     if mode in (None, False, "off") and not (undo and isinstance(raw, dict)):
         return None
     if mode not in (None, False, "off", True, "on", "dry_run") or not raw.get("url") or not raw.get("folder"):
-        LOGGER.warning("photos.immich_hearts needs mode (on, dry_run or off), url and folder; leaving it off.")
+        LOGGER.warning("photos.immich needs url, folder and hearts (on, dry_run or off); leaving it off.")
         return None
-    only, max_clears = raw.get("only"), raw.get("max_clears", MAX_CLEARS)
-    if not isinstance(only, list | None) or type(max_clears) is not int:
-        LOGGER.warning("photos.immich_hearts: only is a list of files and max_clears a number; leaving it off.")
+    libraries, only, max_clears = raw.get("libraries"), raw.get("only"), raw.get("max_clears", MAX_CLEARS)
+    if not isinstance(libraries, list | None) or not isinstance(only, list | None) or type(max_clears) is not int:
+        LOGGER.warning("photos.immich: libraries and only are lists and max_clears a number; leaving it off.")
         return None
     return Settings(
         write=mode in (True, "on"),
         url=str(raw["url"]).rstrip("/"),
         folder=str(raw["folder"]).rstrip("/"),
         api_key_file=str(raw.get("api_key_file") or "/config/immich_api_key"),
+        libraries=libraries,
         only=only,
         max_clears=max_clears,
     )
@@ -101,12 +106,12 @@ class Immich:
     def find(self, paths: list[str]) -> dict[str, dict]:
         """The assets at exactly these paths, by path. Trashed ones are not returned."""
         found = {}
-        for batch in _batches(paths):
+        for batch in _batches(paths, _FIND_BATCH):
             wanted = {"originalPath": {"in": batch}, "trashedAt": {"eq": None}}
             answer = requests.post(
                 f"{self._url}/api/search/metadata",
                 headers=self._headers,
-                json={"filter": wanted, "size": 1000},
+                json={"filter": wanted, "size": _FIND_BATCH},
                 timeout=_TIMEOUT,
             )
             answer.raise_for_status()
@@ -127,7 +132,7 @@ class Immich:
         One id it refuses fails the whole call, so then each is sent by itself.
         """
         accepted = set()
-        for batch in _batches(ids):
+        for batch in _batches(ids, _BATCH):
             if self._put(batch, value):
                 accepted.update(batch)
             else:
@@ -147,8 +152,8 @@ class Immich:
         return True
 
 
-def _batches(items: list) -> list[list]:
-    return [items[i : i + _BATCH] for i in range(0, len(items), _BATCH)]
+def _batches(items: list, size: int) -> list[list]:
+    return [items[i : i + size] for i in range(0, len(items), size)]
 
 
 def _load_ledger() -> dict[str, dict]:
@@ -178,17 +183,23 @@ def sync_hearts(config: dict) -> None:
     if chosen is None:
         return
     index = photo_index.PhotoIndex.load(photo_index.default_path())
-    hearts = index.hearts(SHARED_LIBRARY_PREFIX) if index else {}
-    if not hearts:
-        LOGGER.info("Immich hearts: no complete Shared Library pass has recorded hearts yet; waiting for one.")
+    everything = index.hearts() if index else []
+    photos = [p for p in everything if chosen.libraries is None or p.library in chosen.libraries]
+    if not photos:
+        LOGGER.info("Immich hearts: no complete photo pass has recorded hearts yet; waiting for one.")
+        web_signals.record_immich_hearts(problem="waiting")
         return
     ledger = _load_ledger()
     # Two iCloud records can share one file; a heart on either counts.
     files: dict[str, _File] = {}
-    for photo, (path, hearted) in hearts.items():
-        file = files.setdefault(path, _File())
-        file.photos.append(photo)
-        file.hearted |= hearted
+    for photo in photos:
+        file = files.setdefault(photo.path, _File())
+        file.photos.append(photo.asset_id)
+        file.hearted |= photo.hearted
+    # One photo can be in two libraries; a heart in either counts, even in one not carried over.
+    hearts: dict[str, bool] = {}
+    for photo in everything:
+        hearts[photo.asset_id] = hearts.get(photo.asset_id, False) or photo.hearted
     key = _read_key(chosen.api_key_file)
     if key is None:
         wanted = [path for path, file in files.items() if file.hearted]
@@ -196,10 +207,21 @@ def sync_hearts(config: dict) -> None:
             f"Immich hearts: no API key in {chosen.api_key_file}, so nothing was looked up. "
             f"iCloud has {len(wanted)} hearts, {sum(path not in ledger for path in wanted)} not yet carried over.",
         )
+        web_signals.record_immich_hearts(problem="no_key")
         return
     immich = Immich(chosen.url, key)
-    _clear(chosen, immich, ledger, [path for path in ledger if _is_unhearted(path, ledger[path], files, hearts)])
-    _set(chosen, immich, ledger, files)
+    unhearted = [path for path in ledger if _is_unhearted(path, ledger[path], files, hearts)]
+    held = _clear(chosen, immich, ledger, unhearted)
+    new, total, missing = _set(chosen, immich, ledger, files)
+    web_signals.record_immich_hearts(dry_run=not chosen.write, new=new, total=total, missing=missing, held=held)
+
+
+def problem_of(error: Exception) -> str:
+    """What to tell the dashboard when a run fails."""
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if status in (401, 403):
+        return "key_refused"
+    return "unreachable" if isinstance(error, requests.ConnectionError | requests.Timeout) else "failed"
 
 
 @dataclass
@@ -210,17 +232,20 @@ class _File:
     hearted: bool = False
 
 
-def _is_unhearted(path: str, entry: dict, files: dict[str, _File], hearts: dict[str, tuple[str, bool]]) -> bool:
+def _is_unhearted(path: str, entry: dict, files: dict[str, _File], hearts: dict[str, bool]) -> bool:
     """Whether iCloud says this heart is gone. A photo missing from the pass says nothing."""
     if path in files:
         return not files[path].hearted
     # The photo's file has another name now; its old one follows the photo.
-    known = [hearts[photo][1] for photo in entry["photos"] if photo in hearts]
+    known = [hearts[photo] for photo in entry["photos"] if photo in hearts]
     return bool(known) and not any(known)
 
 
-def _set(chosen: Settings, immich: Immich, ledger: dict, files: dict[str, _File]) -> None:
-    """Heart the hearted photos that Immich does not have hearted yet."""
+def _set(chosen: Settings, immich: Immich, ledger: dict, files: dict[str, _File]) -> tuple[int, int, int]:
+    """Heart the hearted photos that Immich does not have hearted yet.
+
+    Returns how many it set, how many of iCloud's hearts Immich now shows, and how many it does not have.
+    """
     before: dict[str, list[dict]] = {}
     for path, entry in ledger.items():
         for photo in entry["photos"]:
@@ -235,8 +260,8 @@ def _set(chosen: Settings, immich: Immich, ledger: dict, files: dict[str, _File]
                 return True
         return False
 
-    done = already = missing = cleared = held = refused = 0
-    for batch in _batches([path for path, file in files.items() if file.hearted]):
+    done = kept = already = missing = cleared = held = refused = 0
+    for batch in _batches([path for path, file in files.items() if file.hearted], _FIND_BATCH):
         found = immich.find([f"{chosen.folder}/{path}" for path in batch])
         new, changed = {}, False
         for path in batch:
@@ -244,6 +269,7 @@ def _set(chosen: Settings, immich: Immich, ledger: dict, files: dict[str, _File]
             if asset is None:
                 missing += 1  # Immich has not scanned it yet, or has it in the trash; the next run asks again
                 continue
+            kept += asset["isFavorite"]
             photos, entry = files[path].photos, ledger.get(path)
             # A new asset at a known path is a new photo to Immich, and another photo may reuse a file name.
             known = entry is not None and entry["asset"] == asset["id"]
@@ -291,18 +317,23 @@ def _set(chosen: Settings, immich: Immich, ledger: dict, files: dict[str, _File]
         f"Immich hearts: {verb} {done - refused}, {already} already hearted, {missing} not in Immich now, "
         f"{cleared} cleared there before a rename, {held} not on the list, {refused} refused",
     )
+    return done - refused, kept + done - refused, missing
 
 
-def _clear(chosen: Settings, immich: Immich, ledger: dict, unhearted: list[str]) -> None:
-    """Clear the hearts this step set whose photo is no longer hearted in iCloud."""
+def _clear(chosen: Settings, immich: Immich, ledger: dict, unhearted: list[str]) -> int:
+    """Clear the hearts this step set whose photo is no longer hearted in iCloud.
+
+    Returns how many the limit held back.
+    """
     if not unhearted:
-        return
+        return 0
     theirs = [path for path in unhearted if ledger[path]["by"] in (THEIRS, CLEARED)]
     settled, ours, gone = _look_up(immich, ledger, [p for p in unhearted if ledger[p]["by"] in (OURS, SETTING)])
-    if len(ours) > chosen.max_clears:
+    held = len(ours) if len(ours) > chosen.max_clears else 0
+    if held:
         LOGGER.warning(
             f"Immich hearts: {len(ours)} un-hearted at once is over the limit of {chosen.max_clears}; clearing none. "
-            "If they are right, raise photos.immich_hearts.max_clears for one pass.",
+            "If they are right, raise photos.immich.max_clears for one pass.",
         )
         ours = []
     if chosen.write:
@@ -315,6 +346,7 @@ def _clear(chosen: Settings, immich: Immich, ledger: dict, unhearted: list[str])
         f"Immich hearts: {verb} {len(ours)}, left {len(theirs)} that people changed in Immich, "
         f"{len(gone)} no longer there",
     )
+    return held
 
 
 def _look_up(immich: Immich, ledger: dict, paths: list[str]) -> tuple[list, list, list]:
@@ -350,11 +382,11 @@ def undo(config: dict) -> tuple[int, int]:
     """
     chosen = settings(config, undo=True)
     if chosen and chosen.write:
-        msg = "Set photos.immich_hearts.mode to off or dry_run first, or the next pass sets the hearts again."
+        msg = "Set photos.immich.hearts to off or dry_run first, or the next pass sets the hearts again."
         raise SystemExit(msg)
     key = _read_key(chosen.api_key_file) if chosen else None
     if key is None:
-        msg = "photos.immich_hearts needs url, folder and a key to undo it."
+        msg = "photos.immich needs url, folder and a key to undo it."
         raise SystemExit(msg)
     ledger = _load_ledger()
     immich = Immich(chosen.url, key)

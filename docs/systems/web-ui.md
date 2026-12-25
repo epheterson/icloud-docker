@@ -13,6 +13,7 @@ The web UI (`src/web.py`) provides an optional Flask-based dashboard for monitor
   seconds while a pass runs and the tab is visible; a hidden tab skips the tick
   and reloads as soon as it becomes visible again
 - With `photos.shared_albums` on, the Photos card adds one line, "Shared Albums: 52 albums, 3 new photos", from the last step's record inside the photos entry of `.last-sync-state.json` (no extra read on page load)
+- With `photos.immich.hearts` on or `dry_run`, the Photos card adds one line, "Immich hearts: 1,204 there, 3 new", or what is wrong (no key, key refused, Immich unreachable), from the same record
 - Show per-library sync state ("Syncing now", relative last-sync, or "Failed"
   with the last completion); list only libraries this container syncs. A
   library Apple is still indexing says "Apple is still indexing this library ·

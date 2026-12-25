@@ -2233,3 +2233,23 @@ def test_a_switched_on_feature_that_never_ran_is_a_first_run(tmp_path):
         assert web._build_service(on, "photos", ".mounted")["shared_albums"] == {"first_run": True}  # noqa: SLF001
         assert web._build_service(off, "photos", ".mounted")["shared_albums"] is None  # noqa: SLF001
         assert web._build_service({"drive": {"destination": str(tmp_path)}, **on}, "drive", ".mounted")["shared_albums"] is None  # noqa: SLF001
+
+
+def test_the_photos_card_shows_hearts_only_while_they_are_on(tmp_path):
+    from unittest.mock import patch as _patch
+
+    from src import web
+
+    record = {"dry_run": False, "new": 3, "total": 1204, "missing": 0, "held": 0}
+    with (
+        _patch("src.web.web_signals.get_sync_state", return_value={"immich_hearts": record}),
+        _patch("src.web.web_signals.pending_force_syncs", return_value=[]),
+    ):
+
+        def shown(mode, service="photos"):
+            both = {"destination": str(tmp_path), "immich": {"hearts": mode}}
+            return web._build_service({"photos": both, "drive": both}, service, ".mounted")["immich_hearts"]  # noqa: SLF001
+
+        assert [shown(mode) for mode in (True, "on", "dry_run")] == [record] * 3
+        assert [shown(mode) for mode in (False, "off", None)] == [None] * 3
+        assert shown(True, "drive") is None

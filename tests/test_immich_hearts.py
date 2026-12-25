@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 import requests
 
-from src import accounts, immich_hearts, photo_change_tokens, sync, sync_photos
+from src import accounts, immich_hearts, photo_change_tokens, sync, sync_photos, web_signals
 from src.shared_albums import photo_index
 from src.shared_albums.photo_index import PhotoIndex, Recorder
 from tests.shared_albums_fakes import TAKEN, entry
@@ -87,8 +87,8 @@ def immich(tmp_path, monkeypatch):
 
 
 def config(immich, mode="on", **overrides):
-    values = {"mode": mode, "url": "http://immich:2283/", "folder": FOLDER, "api_key_file": str(immich.dir / "key")}
-    return {"photos": {"immich_hearts": {**values, **overrides}}}
+    values = {"hearts": mode, "url": "http://immich:2283/", "folder": FOLDER, "api_key_file": str(immich.dir / "key")}
+    return {"photos": {"immich": {**values, **overrides}}}
 
 
 def icloud(hearts, complete=(LIBRARY,), library=LIBRARY):
@@ -179,9 +179,9 @@ def test_a_photo_missing_from_the_pass_is_not_an_unheart(immich):
 
 @pytest.mark.parametrize(
     "state",
-    [{"complete": ()}, {"library": "PrimarySync", "complete": ("PrimarySync",)}, {"favorite": None}, None],
+    [{"complete": ()}, {"favorite": None}, None],
 )
-def test_without_a_complete_shared_pass_nothing_happens(immich, state):
+def test_without_a_complete_pass_nothing_happens(immich, state):
     immich.add("A.HEIC")
     if state is not None:
         state = dict(state)
@@ -278,7 +278,7 @@ def test_an_unreadable_ledger_stops_the_run(immich):
 def test_off_or_unclear_is_off(immich, mode):
     icloud({"A": True})
     assert immich_hearts.settings(config(immich, mode)) is None
-    assert immich_hearts.settings({"photos": {"immich_hearts": True}}) is None
+    assert immich_hearts.settings({"photos": {"immich": True}}) is None
     assert immich_hearts.settings(config(immich, "on", url="")) is None
     immich_hearts.sync_hearts(config(immich, mode))
     assert immich.puts == []
@@ -299,7 +299,7 @@ def test_a_failure_never_fails_the_photo_pass(immich, caplog):
 def test_a_members_config_has_no_hearts_step(immich):
     member = types.SimpleNamespace(id="jo", username="jo@example.com", label="Jo")
     whole = {**config(immich), "accounts": [{"id": "jo", "username": "jo@example.com"}]}
-    assert "immich_hearts" not in accounts.member_config(whole, member)["photos"]
+    assert "immich" not in accounts.member_config(whole, member)["photos"]
 
 
 def _photo(favorite):
@@ -345,7 +345,7 @@ def test_a_heart_on_either_listing_of_one_file_counts(seconds, order):
         taken = int(TAKEN.timestamp()) + later
         index.add(entry(library=LIBRARY, path="A.HEIC", asset_id="A", taken=taken, favorite=favorite))
     index.mark_complete({LIBRARY})
-    assert index.hearts("SharedSync-") == {"A": ("A.HEIC", True)}
+    assert index.hearts() == [(LIBRARY, "A", "A.HEIC", True)]
 
 
 @pytest.mark.parametrize(
@@ -355,7 +355,8 @@ def test_a_heart_on_either_listing_of_one_file_counts(seconds, order):
         (LIBRARY, True, 0, "heart"),
         (LIBRARY, True, 1, ""),
         (LIBRARY, None, 1, ""),
-        ("PrimarySync", False, 1, ""),
+        ("PrimarySync", False, 1, "heart"),
+        ("PrimarySync", None, 1, ""),
     ],
 )
 def test_a_changed_heart_runs_the_pass(library, known, now, why):
@@ -469,7 +470,7 @@ def test_a_new_asset_at_the_same_path_is_hearted_again(immich):
 
 
 def test_one_refused_asset_does_not_hold_up_the_rest(immich, caplog):
-    names = [f"P{n}" for n in range(immich_hearts._BATCH + 1)]
+    names = [f"P{n}" for n in range(immich_hearts._FIND_BATCH + 1)]
     for name in names:
         immich.add(f"{name}.HEIC")
     immich.refuse = {"id-P0.HEIC"}
@@ -606,9 +607,90 @@ def test_a_lost_answer_to_an_unheart_is_not_someones_clear(immich, monkeypatch):
     assert (immich.hearted(), ledger()) == (["A.HEIC"], {"A": "ours"})
 
 
-def test_the_status_is_logged(caplog):
+def test_the_status_is_logged(immich, caplog):
     error = requests.HTTPError("http://secret", response=types.SimpleNamespace(status_code=403))
     with patch.object(immich_hearts, "sync_hearts", side_effect=error):
         sync._perform_immich_hearts({})
     assert "status 403" in caplog.text
+    assert web_signals.get_sync_state("photos")["immich_hearts"]["problem"] == "key_refused"
     assert "http://secret" not in caplog.text
+
+
+def card():
+    """What the Photos card is told, without its timestamp."""
+    record = dict(web_signals.get_sync_state("photos")["immich_hearts"])
+    assert record.pop("completed_at") > 0
+    return record
+
+
+def both_libraries():
+    index = PhotoIndex(photo_index.default_path())
+    for library, photo, favorite in (("PrimarySync", "Mine", True), (LIBRARY, "Ours", True), (LIBRARY, "Both", False)):
+        index.add(entry(library=library, path=f"{photo}.HEIC", asset_id=photo, favorite=favorite))
+    index.add(entry(library="PrimarySync", path="mine/Both.HEIC", asset_id="Both", favorite=True))
+    index.mark_complete({"PrimarySync", LIBRARY})
+    index.save()
+
+
+def test_every_library_is_carried_unless_some_are_named(immich):
+    for path in ("Mine.HEIC", "Ours.HEIC", "Both.HEIC", "mine/Both.HEIC"):
+        immich.add(path)
+    both_libraries()
+    immich_hearts.sync_hearts(config(immich, libraries=[LIBRARY]))
+    assert immich.hearted() == ["Ours.HEIC"]
+    immich_hearts.sync_hearts(config(immich))
+    assert immich.hearted() == ["Mine.HEIC", "Ours.HEIC", "mine/Both.HEIC"]
+
+
+def test_a_library_taken_off_the_list_keeps_its_hearts(immich):
+    for path in ("Mine.HEIC", "Ours.HEIC", "Both.HEIC", "mine/Both.HEIC"):
+        immich.add(path)
+    both_libraries()
+    immich_hearts.sync_hearts(config(immich))
+    immich_hearts.sync_hearts(config(immich, libraries=[LIBRARY]))
+    assert immich.hearted() == ["Mine.HEIC", "Ours.HEIC", "mine/Both.HEIC"]
+
+
+def test_the_card_is_told_the_counts(immich):
+    for name, favorite in (("A", False), ("B", True)):
+        immich.add(f"{name}.HEIC", favorite)
+    icloud({"A": True, "B": True, "NotScanned": True})
+    immich_hearts.sync_hearts(config(immich, "dry_run"))
+    assert card() == {"dry_run": True, "new": 1, "total": 2, "missing": 1, "held": 0}
+    immich_hearts.sync_hearts(config(immich))
+    assert card() == {"dry_run": False, "new": 1, "total": 2, "missing": 1, "held": 0}
+    immich_hearts.sync_hearts(config(immich))
+    assert card() == {"dry_run": False, "new": 0, "total": 2, "missing": 1, "held": 0}
+    icloud({"A": False, "B": True})
+    immich_hearts.sync_hearts(config(immich, max_clears=0))
+    assert card() == {"dry_run": False, "new": 0, "total": 1, "missing": 0, "held": 1}
+
+
+def test_the_card_is_told_what_is_missing(immich):
+    immich_hearts.sync_hearts(config(immich))
+    assert card() == {"problem": "waiting"}
+    icloud({"A": True})
+    immich_hearts.sync_hearts(config(immich, api_key_file="/nope"))
+    assert card() == {"problem": "no_key"}
+
+
+@pytest.mark.parametrize(
+    ("error", "problem"),
+    [
+        (requests.HTTPError(response=types.SimpleNamespace(status_code=401)), "key_refused"),
+        (requests.HTTPError(response=types.SimpleNamespace(status_code=500)), "failed"),
+        (requests.ConnectionError(), "unreachable"),
+        (requests.Timeout(), "unreachable"),
+        (KeyError("x"), "failed"),
+    ],
+)
+def test_a_failure_is_named(error, problem):
+    assert immich_hearts.problem_of(error) == problem
+
+
+def test_a_card_that_cannot_be_written_never_fails_the_pass(immich):
+    with (
+        patch.object(immich_hearts, "sync_hearts", side_effect=KeyError("x")),
+        patch.object(web_signals, "record_immich_hearts", side_effect=OSError),
+    ):
+        sync._perform_immich_hearts({})

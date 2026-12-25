@@ -83,6 +83,32 @@ def _shared_albums_line(shared: Any) -> str | None:
     return "Shared Albums: " + ", ".join(parts)
 
 
+_IMMICH_PROBLEMS = {
+    "waiting": "Immich hearts: waiting for a complete photo backup",
+    "no_key": "Immich hearts: no API key found",
+    "key_refused": "Immich hearts: Immich refused the API key",
+    "unreachable": "Immich hearts: can't reach Immich, retrying next cycle",
+    "failed": "Immich hearts: last run failed, retrying next cycle",
+}
+
+
+def _immich_hearts_line(hearts: Any) -> str | None:
+    """"Immich hearts: 1,204 there, 3 new", from the last step's record (None when it never ran)."""
+    if not isinstance(hearts, dict):
+        return None
+    if hearts.get("problem"):
+        return _IMMICH_PROBLEMS.get(hearts["problem"])
+    if hearts.get("dry_run"):
+        parts = [f"dry run, {_count(hearts['new'])} would be set"]
+    else:
+        parts = [f"{_count(hearts['total'])} there", f"{_count(hearts['new'])} new"]
+    if hearts["missing"]:
+        parts.append(f"{_count(hearts['missing'])} not in Immich yet")
+    if hearts["held"]:
+        parts.append(f"{_count(hearts['held'])} removals held back by the limit")
+    return "Immich hearts: " + ", ".join(parts)
+
+
 def cleanup_held_line(held: Any) -> str | None:
     """Plain words for photo cleanup the delete limit is holding back (None when nothing is)."""
     entries = [h for h in held.values() if isinstance(h, dict)] if isinstance(held, dict) else []
@@ -148,6 +174,7 @@ def _service_view(service: dict) -> dict[str, Any]:
         "all_indexing": all_indexing,
         "problem": problem,
         "shared_albums_line": _shared_albums_line(service.get("shared_albums")),
+        "immich_hearts_line": _immich_hearts_line(service.get("immich_hearts")),
     }
 
 

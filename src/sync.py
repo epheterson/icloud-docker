@@ -1067,15 +1067,26 @@ def _perform_shared_albums(config, api, photos_destination: str) -> None:
 
 
 def _perform_immich_hearts(config) -> None:
-    """Carry hearts into Immich when ``photos.immich_hearts`` is on. Never fails the photo pass."""
-    try:
-        from src.immich_hearts import sync_hearts
+    """Carry hearts into Immich when ``photos.immich.hearts`` is on. Never fails the photo pass."""
+    from src import immich_hearts
 
-        sync_hearts(config)
+    try:
+        immich_hearts.sync_hearts(config)
     except Exception as e:  # noqa: BLE001 - the photo pass must not fail because of this step
         status = getattr(getattr(e, "response", None), "status_code", None)
         why = type(e).__name__ + (f", status {status}" if status else "")
         LOGGER.warning(f"Immich hearts could not run this cycle ({why}); it will try again next cycle.")
+        _publish_immich_problem(immich_hearts.problem_of(e))
+
+
+def _publish_immich_problem(problem: str) -> None:
+    """Tell the Photos card the hearts step failed. Best-effort."""
+    try:
+        from src import web_signals
+
+        web_signals.record_immich_hearts(problem=problem)
+    except Exception as e:  # noqa: BLE001
+        LOGGER.debug(f"Could not publish the Immich state: {e!s}")
 
 
 def _publish_shared_albums_problem(problem: str) -> None:
