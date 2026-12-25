@@ -1073,7 +1073,9 @@ def _perform_immich_hearts(config) -> None:
 
         sync_hearts(config)
     except Exception as e:  # noqa: BLE001 - the photo pass must not fail because of this step
-        LOGGER.warning(f"Immich hearts could not run this cycle ({type(e).__name__}); it will try again next cycle.")
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        why = type(e).__name__ + (f", status {status}" if status else "")
+        LOGGER.warning(f"Immich hearts could not run this cycle ({why}); it will try again next cycle.")
 
 
 def _publish_shared_albums_problem(problem: str) -> None:

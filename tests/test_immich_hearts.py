@@ -17,10 +17,12 @@ FOLDER = "/nas/photos"
 
 
 class FakeImmich:
-    """Answers the two calls; like Immich, an unknown id fails the whole update."""
+    """Answers the three calls; like Immich, an unknown id fails the whole update."""
 
     def __init__(self):
         self.assets = {}
+        self.trash = {}
+        self.refuse = set()
         self.puts = []
         self.fail_put = False
 
@@ -31,12 +33,26 @@ class FakeImmich:
     def hearted(self):
         return sorted(p.removeprefix(f"{FOLDER}/") for p, a in self.assets.items() if a["isFavorite"])
 
-    def _reply(self, body=None, error=None):
+    def hide(self, path):
+        """Trash the asset, or take its library offline: search no longer returns it."""
+        self.trash[f"{FOLDER}/{path}"] = self.assets.pop(f"{FOLDER}/{path}")
+
+    def restore(self, path):
+        self.assets[f"{FOLDER}/{path}"] = self.trash.pop(f"{FOLDER}/{path}")
+
+    def get(self, url, headers, timeout):
+        asset_id = url.removeprefix("http://immich:2283/api/assets/")
+        for asset in [*self.assets.values(), *self.trash.values()]:
+            if asset["id"] == asset_id:
+                return self._reply(dict(asset))
+        return self._reply(error="400", status=400)
+
+    def _reply(self, body=None, error=None, status=200):
         def raise_for_status():
             if error:
                 raise requests.HTTPError(error)
 
-        return types.SimpleNamespace(raise_for_status=raise_for_status, json=lambda: body)
+        return types.SimpleNamespace(raise_for_status=raise_for_status, json=lambda: body, status_code=status)
 
     def post(self, url, headers, json, timeout):
         assert url == "http://immich:2283/api/search/metadata"
@@ -48,8 +64,10 @@ class FakeImmich:
     def put(self, url, headers, json, timeout):
         assert url == "http://immich:2283/api/assets"
         known = {a["id"]: a for a in self.assets.values()}
-        if self.fail_put or any(i not in known for i in json["ids"]):
-            return self._reply(error="400")
+        if self.fail_put:
+            return self._reply(error="500", status=500)
+        if any(i not in known or i in self.refuse for i in json["ids"]):
+            return self._reply(error="400", status=400)
         self.puts.append((json["ids"], json["isFavorite"]))
         for i in json["ids"]:
             known[i]["isFavorite"] = json["isFavorite"]
@@ -62,6 +80,7 @@ def immich(tmp_path, monkeypatch):
     monkeypatch.setattr("src.web_signals._config_dir", lambda: str(tmp_path))
     monkeypatch.setattr(immich_hearts.requests, "post", fake.post)
     monkeypatch.setattr(immich_hearts.requests, "put", fake.put)
+    monkeypatch.setattr(immich_hearts.requests, "get", fake.get)
     (tmp_path / "key").write_text("secret\n")
     fake.dir = tmp_path
     return fake
@@ -81,8 +100,18 @@ def icloud(hearts, complete=(LIBRARY,), library=LIBRARY):
     index.save()
 
 
+def files(*rows):
+    """Write an index of (photo id, path, heart) rows, in this order."""
+    index = PhotoIndex(photo_index.default_path())
+    for second, (photo, path, favorite) in enumerate(rows):
+        taken = int(TAKEN.timestamp()) + second
+        index.add(entry(library=LIBRARY, path=path, asset_id=photo, favorite=favorite, taken=taken))
+    index.mark_complete({LIBRARY})
+    index.save()
+
+
 def ledger():
-    return {k: v["by"] for k, v in immich_hearts._load_ledger().items()}
+    return {k.removesuffix(".HEIC"): v["by"] for k, v in immich_hearts._load_ledger().items()}
 
 
 def test_new_hearts_are_set_by_path_and_theirs_are_left(immich):
@@ -208,7 +237,7 @@ def test_an_unheart_for_a_photo_immich_lost_does_not_block_the_rest(immich):
     del immich.assets[f"{FOLDER}/A.HEIC"]
     icloud({"A": False, "B": False})
     immich_hearts.sync_hearts(config(immich))
-    assert (immich.hearted(), ledger()) == ([], {})
+    assert (immich.hearted(), ledger()) == ([], {"A": "ours"})
 
 
 def test_undo_clears_exactly_what_we_set(immich):
@@ -217,10 +246,16 @@ def test_undo_clears_exactly_what_we_set(immich):
     immich.add("Gone.HEIC")
     icloud({"A": True, "B": True, "Gone": True})
     immich_hearts.sync_hearts(config(immich))
-    del immich.assets[f"{FOLDER}/Gone.HEIC"]
-    assert immich_hearts.undo(config(immich)) == 2
+    immich.hide("Gone.HEIC")
+    with pytest.raises(SystemExit, match="off or dry_run"):
+        immich_hearts.undo(config(immich))
+    assert immich_hearts.undo(config(immich, "off", folder="/wrong")) == (0, 2)
+    assert immich_hearts.undo(config(immich, "off")) == (1, 1)
     assert immich.hearted() == ["B.HEIC"]
-    assert ledger() == {"B": "theirs"}
+    assert ledger() == {"B": "theirs", "Gone": "ours"}
+    immich.restore("Gone.HEIC")
+    assert immich_hearts.undo(config(immich, "dry_run")) == (1, 0)
+    assert immich.hearted() == ["B.HEIC"]
     with pytest.raises(SystemExit):
         immich_hearts.undo({})
 
@@ -329,3 +364,175 @@ def test_a_changed_heart_runs_the_pass(library, known, now, why):
     values = {"masterRef": {"recordName": "A"}, "assetDate": TAKEN.timestamp() * 1000, "isFavorite": now}
     record = {"recordType": "CPLAsset", "fields": {k: {"value": v} for k, v in values.items()}}
     assert photo_change_tokens._touches_files(record, library, lambda: index) == why
+
+
+def test_an_unheart_waits_for_a_trashed_photo_to_come_back(immich):
+    immich.add("A.HEIC")
+    icloud({"A": True})
+    immich_hearts.sync_hearts(config(immich))
+    immich.hide("A.HEIC")
+    icloud({"A": False})
+    immich_hearts.sync_hearts(config(immich))
+    immich.restore("A.HEIC")
+    immich_hearts.sync_hearts(config(immich))
+    assert (immich.hearted(), ledger()) == ([], {})
+
+
+def test_two_icloud_records_of_one_file_are_one_heart(immich):
+    immich.add("A.HEIC")
+    files(("1", "A.HEIC", True), ("2", "A.HEIC", True))
+    immich_hearts.sync_hearts(config(immich))
+    files(("1", "A.HEIC", False), ("2", "A.HEIC", True))
+    immich_hearts.sync_hearts(config(immich))
+    assert immich.hearted() == ["A.HEIC"]
+    files(("1", "A.HEIC", False), ("2", "A.HEIC", False))
+    immich_hearts.sync_hearts(config(immich))
+    assert immich.hearted() == []
+
+
+def test_a_second_record_does_not_put_back_a_heart_someone_cleared(immich):
+    immich.add("A.HEIC")
+    files(("1", "A.HEIC", True))
+    immich_hearts.sync_hearts(config(immich))
+    immich.add("A.HEIC", False)
+    files(("1", "A.HEIC", True), ("2", "A.HEIC", True))
+    immich_hearts.sync_hearts(config(immich))
+    assert immich.hearted() == []
+
+
+@pytest.mark.parametrize("trashed", [True, False])
+def test_a_rename_does_not_put_back_a_heart_someone_cleared(immich, trashed):
+    immich.add("A.HEIC")
+    files(("A", "A.HEIC", True))
+    immich_hearts.sync_hearts(config(immich))
+    immich.add("A.HEIC", False)
+    if trashed:
+        immich.hide("A.HEIC")
+    immich.add("A.JPG")
+    files(("A", "A.JPG", True))
+    for _ in range(2):
+        immich_hearts.sync_hearts(config(immich))
+    assert immich.hearted() == []
+
+
+def test_an_edit_and_its_revert_leave_no_heart_behind(immich):
+    immich.add("A.HEIC")
+    files(("A", "A.HEIC", True))
+    immich_hearts.sync_hearts(config(immich))
+    immich.hide("A.HEIC")
+    immich.add("A.JPG")
+    files(("A", "A.JPG", True))
+    immich_hearts.sync_hearts(config(immich))
+    assert immich.hearted() == ["A.JPG"]
+    immich.hide("A.JPG")
+    immich.restore("A.HEIC")
+    files(("A", "A.HEIC", True))
+    immich_hearts.sync_hearts(config(immich))
+    assert ledger() == {"A": "ours", "A.JPG": "ours"}
+    files(("A", "A.HEIC", False))
+    immich_hearts.sync_hearts(config(immich))
+    immich.restore("A.JPG")
+    immich_hearts.sync_hearts(config(immich))
+    assert (immich.hearted(), ledger()) == ([], {})
+
+
+def test_a_heart_cleared_then_added_by_hand_is_theirs(immich):
+    immich.add("A.HEIC")
+    immich.add("B.HEIC")
+    icloud({"A": True, "B": True})
+    immich_hearts.sync_hearts(config(immich))
+    immich.add("A.HEIC", False)
+    immich.add("B.HEIC", False)
+    immich_hearts.sync_hearts(config(immich))
+    assert ledger() == {"A": "cleared", "B": "cleared"}
+    immich.add("A.HEIC", True)
+    immich_hearts.sync_hearts(config(immich))
+    assert ledger() == {"A": "theirs", "B": "cleared"}
+    immich.add("B.HEIC", True)
+    icloud({"A": False, "B": False})
+    immich_hearts.sync_hearts(config(immich))
+    assert (immich.hearted(), ledger()) == (["A.HEIC", "B.HEIC"], {})
+
+
+def test_a_new_asset_at_the_same_path_is_hearted_again(immich):
+    immich.add("A.HEIC", asset_id="old")
+    icloud({"A": True})
+    immich_hearts.sync_hearts(config(immich))
+    immich.add("A.HEIC", asset_id="new")
+    immich_hearts.sync_hearts(config(immich))
+    assert immich.hearted() == ["A.HEIC"]
+    # Un-hearted after another re-scan: the new asset's heart is not ours to clear.
+    immich.add("A.HEIC", True, asset_id="newer")
+    icloud({"A": False})
+    immich_hearts.sync_hearts(config(immich))
+    assert (immich.hearted(), ledger()) == (["A.HEIC"], {})
+
+
+def test_one_refused_asset_does_not_hold_up_the_rest(immich, caplog):
+    names = [f"P{n}" for n in range(immich_hearts._BATCH + 1)]
+    for name in names:
+        immich.add(f"{name}.HEIC")
+    immich.refuse = {"id-P0.HEIC"}
+    icloud(dict.fromkeys(names, True))
+    with caplog.at_level("INFO"):
+        immich_hearts.sync_hearts(config(immich))
+    assert len(immich.hearted()) == len(names) - 1
+    assert "P0" not in ledger()
+    assert "1 refused" in caplog.text
+    immich.refuse = {"id-P1.HEIC"}
+    icloud({"P1": False, "P2": False})
+    immich_hearts.sync_hearts(config(immich))
+    assert ledger()["P1"] == "ours"
+    assert "P2" not in ledger()
+
+
+def test_when_all_are_refused_only_a_few_are_asked_one_by_one(immich, monkeypatch):
+    names = [f"P{n:03}" for n in range(immich_hearts._BATCH + 1)]
+    for name in names:
+        immich.add(f"{name}.HEIC")
+    immich.refuse = {f"id-{name}.HEIC" for name in names[:-1]}
+    calls = []
+    put = immich_hearts.requests.put
+    monkeypatch.setattr(immich_hearts.requests, "put", lambda *a, **k: calls.append(1) or put(*a, **k))
+    icloud(dict.fromkeys(names, True))
+    immich_hearts.sync_hearts(config(immich))
+    assert immich.hearted() == [f"{names[-1]}.HEIC"]
+    assert len(calls) == 1 + immich_hearts._PROBE + 1
+
+
+def test_a_limit_holds_across_runs(immich, caplog):
+    for name in "ABC":
+        immich.add(f"{name}.HEIC")
+    icloud(dict.fromkeys("ABC", True))
+    for _ in range(2):
+        with caplog.at_level("INFO"):
+            immich_hearts.sync_hearts(config(immich, limit=1))
+        assert immich.hearted() == ["A.HEIC"]
+    assert "2 over the limit" in caplog.text
+    immich_hearts.sync_hearts(config(immich))
+    assert len(immich.hearted()) == 3
+
+
+def test_a_raised_limit_lets_many_unhearts_through(immich):
+    names = [f"P{n}" for n in range(immich_hearts.MAX_CLEARS + 1)]
+    for name in names:
+        immich.add(f"{name}.HEIC")
+    icloud(dict.fromkeys(names, True))
+    immich_hearts.sync_hearts(config(immich))
+    icloud(dict.fromkeys(names, False))
+    immich_hearts.sync_hearts(config(immich, max_clears=len(names)))
+    assert (immich.hearted(), ledger()) == ([], {})
+
+
+@pytest.mark.parametrize("bad", ["1", -1, True, 1.5])
+def test_an_unclear_limit_is_off(immich, bad):
+    assert immich_hearts.settings(config(immich, limit=bad)) is None
+    assert immich_hearts.settings(config(immich, max_clears=bad)) is None
+
+
+def test_the_status_is_logged(caplog):
+    error = requests.HTTPError("http://secret", response=types.SimpleNamespace(status_code=403))
+    with patch.object(immich_hearts, "sync_hearts", side_effect=error):
+        sync._perform_immich_hearts({})
+    assert "status 403" in caplog.text
+    assert "http://secret" not in caplog.text
